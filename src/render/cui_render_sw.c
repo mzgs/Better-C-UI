@@ -282,7 +282,7 @@ typedef struct {
     const cui_draw_data *dd;
     cui_sw_renderer *r;
     uint8_t *pixels;
-    int width, height, stride;
+    int stride;
     cui_sw_format fmt;
     int x0, y0, x1, y1;   /* the part this job paints */
 } cui__sw_job;
@@ -619,7 +619,7 @@ static void cui__sw_paint_rect(cui_sw_renderer *r, const cui_draw_data *dd, void
     int band = (h + threads - 1) / threads;
     for (int t = 0; t < threads; t++) {
         jobs[t].dd = dd; jobs[t].r = r; jobs[t].pixels = pixels;
-        jobs[t].width = width; jobs[t].height = height; jobs[t].stride = stride; jobs[t].fmt = fmt;
+        jobs[t].stride = stride; jobs[t].fmt = fmt;
         jobs[t].x0 = x0; jobs[t].x1 = x1;
         jobs[t].y0 = y0 + t * band; jobs[t].y1 = CUI_MIN(y1, y0 + (t + 1) * band);
     }
@@ -730,10 +730,10 @@ void cui_sw_render(cui_sw_renderer *r, const cui_draw_data *dd, void *pixels, in
         r->damage[0] = 0; r->damage[1] = 0; r->damage[2] = width; r->damage[3] = height;
     } else {
         /* one span of changed tiles per tile row; rows with overlapping spans are joined */
-        int rx0 = 0, rx1 = 0, ry0 = -1, ry1 = 0, dirty_tiles = 0;
+        int rx0 = 0, rx1 = 0, ry0 = -1, ry1 = 0;
         for (int ty = 0; ty <= th; ty++) {
             int a = -1, b = -1;
-            if (ty < th) for (int tx = 0; tx < tw; tx++) if (r->tiles[ty * tw + tx] != r->prev[ty * tw + tx] || r->force[ty * tw + tx]) { if (a < 0) a = tx; b = tx; dirty_tiles++; }
+            if (ty < th) for (int tx = 0; tx < tw; tx++) if (r->tiles[ty * tw + tx] != r->prev[ty * tw + tx] || r->force[ty * tw + tx]) { if (a < 0) a = tx; b = tx; }
             if (a >= 0 && ry0 >= 0 && a <= rx1 && b >= rx0 - 1) { rx0 = CUI_MIN(rx0, a); rx1 = CUI_MAX(rx1, b); ry1 = ty; continue; }
             if (ry0 >= 0) {   /* paint the rectangle so far */
                 int x0 = rx0 * CUI__SW_TILE, y0 = ry0 * CUI__SW_TILE, x1 = CUI_MIN(width, (rx1 + 1) * CUI__SW_TILE), y1 = CUI_MIN(height, (ry1 + 1) * CUI__SW_TILE);
@@ -744,7 +744,6 @@ void cui_sw_render(cui_sw_renderer *r, const cui_draw_data *dd, void *pixels, in
             }
             if (a >= 0) { rx0 = a; rx1 = b; ry0 = ry1 = ty; }
         }
-        (void)dirty_tiles;
     }
     uint64_t *t = r->prev; r->prev = r->tiles; r->tiles = t;
 }

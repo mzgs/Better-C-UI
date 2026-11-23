@@ -485,13 +485,10 @@ int cui_source_list(cui_ctx *ui, const char *id_str, const cui_source *sources, 
         int nt = cui__text_node(ui, cui__frame_printf(ui, "%d", k + 1), -1, CUI_FONT_MEDIUM, cui__fs(ui, 10.5f), CUI_C(ui, TEXT_MUTED), false);
         ui->nodes[nt].line_height = 1.3f; ui->nodes[nt].flags |= CUI_NF_TABULAR;
         cui__close(ui);
-        cui_text_opts to;
-        memset(&to, 0, sizeof to);
         int t = cui__text_node(ui, s->title ? s->title : dom, -1, CUI_FONT_MEDIUM, cui__fs(ui, ui->theme.text_sm - 0.5f), CUI_C(ui, FOREGROUND), true);
         ui->nodes[t].line_height = 1.35f;
         ui->nodes[t].max_h = cui__fs(ui, ui->theme.text_sm - 0.5f) * 1.35f * 2 + 1;
         ui->nodes[t].flags |= CUI_NF_CLIP;
-        (void)to;
         cui__close(ui);
         cui__focus_ring(ui, c, r.focus_visible ? 1.0f : 0.0f);
         if (s->snippet || s->url) {
@@ -697,7 +694,7 @@ int cui_prompt_suggestions_ex(cui_ctx *ui, const char *id_str, const cui_prompt_
         cui__tween(ui, &st->hover, r.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
         cui_transition *press = &st->press;
         if (press->x <= 0) press->x = 1;
-        cui__transition(ui, press, r.pressed ? CUI__PRESS_WIDE : 1.0f, CUI__T_PRESS, CUI__EASE_FEEDBACK);
+        cui__transition(ui, press, r.pressed ? CUI__PRESS : 1.0f, CUI__T_PRESS, CUI__EASE_FEEDBACK);
         int c = cui__node_new(ui, cid);
         cui_node *cn = &ui->nodes[c];
         cn->dir = CUI_ROW; cn->gap = 12; cn->align = CUI_ALIGN_START;

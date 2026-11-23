@@ -122,7 +122,7 @@ bool cui__popup_begin(cui_ctx *ui, cui_id id, cui_id anchor, int placement, floa
     }
     float target = p->open ? 1.0f : 0.0f;
     float duration = p->open ? (menu || p->at_mouse ? CUI__T_MENU : CUI__T_ENTER) : CUI__T_EXIT;
-    cui__transition(ui, &p->s, target, keyboard ? 0 : duration, p->open ? CUI__EASE_ENTER : CUI__EASE_EXIT);
+    cui__transition(ui, &p->s, target, keyboard ? 0 : duration, CUI__EASE_ENTER);
     if (!p->open && p->s.x == 0) return false;
     float t = cui__clampf(p->s.x, 0, 1);
     p->anchor = anchor;
@@ -503,7 +503,6 @@ bool cui_select_ex(cui_ctx *ui, const char *id_str, const char *const *items, in
             cui__text_field(ui, sid, st->query, sizeof st->query, &io, false, 0, CUI_ICON_SEARCH);
             cui__close(ui);
         }
-        cui__menu_nav *nav = cui_state(ui, pid ^ 0x4E4156u, sizeof *nav);
         int shown_count = 0;
         cui_box sb;
         memset(&sb, 0, sizeof sb);
@@ -531,7 +530,6 @@ bool cui_select_ex(cui_ctx *ui, const char *id_str, const char *const *items, in
             cui__text_node(ui, "No results", -1, CUI_FONT_BODY, fs, custom_text ? cui_alpha(fg, 0.65f) : CUI_C(ui, TEXT_MUTED), false);
             cui__close(ui);
         }
-        (void)nav;
         cui__scroll_end_ex(ui);
         cui__popup_end(ui);
     }
@@ -692,7 +690,7 @@ static void cui__tooltip_render(cui_ctx *ui) {
     cui__tooltip_state *tt = cui__tooltip_get(ui);
     bool show = tt->visible && (tt->passive || ui->hot == tt->anchor);
     bool neighbour = show && tt->shown && tt->anchor != tt->shown;
-    cui__transition(ui, &tt->t, show ? 1.0f : 0.0f, neighbour ? 0 : CUI__T_TOOLTIP, show ? CUI__EASE_ENTER : CUI__EASE_EXIT);
+    cui__transition(ui, &tt->t, show ? 1.0f : 0.0f, neighbour ? 0 : CUI__T_TOOLTIP, CUI__EASE_ENTER);
     if (show) tt->last_shown = ui->time;
     tt->visible = false;
     if (!show) tt->passive = false;
@@ -766,7 +764,7 @@ static bool cui__modal_begin(cui_ctx *ui, cui_id id, const char *title, bool *op
     st->was_open = is_open;
     float target = is_open ? 1.0f : 0.0f;
     float duration = is_open ? (kind == 0 ? CUI__T_DIALOG : CUI__T_SIDEBAR) : CUI__T_MODAL_EXIT;
-    cui__transition(ui, &st->t, target, keyboard ? 0 : duration, is_open ? CUI__EASE_ENTER : CUI__EASE_EXIT);
+    cui__transition(ui, &st->t, target, keyboard ? 0 : duration, CUI__EASE_ENTER);
     if (!is_open && st->t.x == 0) return false;
     float t = cui__clampf(st->t.x, 0, 1);
     cui_id scrim_id = id ^ 0x5C819u;
@@ -836,7 +834,6 @@ static bool cui__modal_begin(cui_ctx *ui, cui_id id, const char *title, bool *op
     b->keyboard = keyboard;
     b->open = open;
     if (!is_open) cui_push_disabled(ui, true);
-    if (ui->dialog_depth < 8) ui->dialog_stack[ui->dialog_depth++] = id;
     cui_push_id_int(ui, (int)id);
     /* header */
     int head = cui__node_new(ui, 0);
@@ -878,7 +875,6 @@ static void cui__modal_end(cui_ctx *ui, int kind) {
     cui_pop_id(ui);
     cui__close(ui);           /* panel */
     cui__float_end(ui);       /* root */
-    if (ui->dialog_depth > 0) ui->dialog_depth--;
     if (ui->mb_depth > 0) {
         cui__modal_build *b = &ui->mb_stack[--ui->mb_depth];
         if (b->keyboard && b->open && !*b->open) {
@@ -984,7 +980,7 @@ static void cui__toasts_render(cui_ctx *ui) {
         }
         t->updated = ui->time;
         cui__transition(ui, &t->enter, t->dismissed ? 0.0f : 1.0f,
-                        t->dismissed ? CUI__T_EXIT : CUI__T_TOAST, t->dismissed ? CUI__EASE_EXIT : CUI__EASE_ENTER);
+                        t->dismissed ? CUI__T_EXIT : CUI__T_TOAST, CUI__EASE_ENTER);
     }
     for (int i = 0; i < ui->toast_count;) {
         cui_toast_item *rt = &ui->toasts[i];
@@ -1693,7 +1689,6 @@ void cui__widgets_begin_frame(cui_ctx *ui) {
     ui->acc_depth = 0;
     ui->tree_depth = 0;
     ui->button_group_depth = 0;
-    ui->dialog_depth = 0;
     memset(&ui->building, 0, sizeof ui->building);
 }
 

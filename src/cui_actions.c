@@ -459,8 +459,7 @@ int cui_speed_dial_ex(cui_ctx *ui, const char *id_str, const cui_speed_action *a
     }
     if (st->press.x == 0) st->press.x = 1;
     float duration = st->open ? CUI__T_ENTER : CUI__T_EXIT;
-    cui__transition(ui, &st->t, st->open ? 1.0f : 0.0f, cui__key_action(ui) ? 0 : duration,
-                    st->open ? CUI__EASE_ENTER : CUI__EASE_EXIT);
+    cui__transition(ui, &st->t, st->open ? 1.0f : 0.0f, cui__key_action(ui) ? 0 : duration, CUI__EASE_ENTER);
     cui__transition(ui, &st->press, r.pressed ? CUI__PRESS : 1.0f, CUI__T_PRESS, CUI__EASE_FEEDBACK);
     cui__tween(ui, &st->hover, r.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
     float size = 52;

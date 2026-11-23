@@ -661,7 +661,6 @@ cui_interact cui__interact(cui_ctx *ui, cui_id id, int flags) {
         CUI__GROW(ui, ui->focus_layers, ui->focus_count, ui->focus_layers_cap, 1);
         ui->focus_layers[ui->focus_count] = ui->current_layer;
         ui->focus_order[ui->focus_count++] = id;
-        if (ui->focus_next_request == id) { ui->focus = id; ui->focus_next_request = 0; }
     }
     bool hovered = ui->hot == id && (ui->active == 0 || ui->active == id);
     r.hovered = hovered;
@@ -671,13 +670,9 @@ cui_interact cui__interact(cui_ctx *ui, cui_id id, int flags) {
         else if (!(flags & CUI_IF_KEEP_FOCUS)) { ui->focus = 0; }
         if (ui->click_count >= 2) r.double_clicked = true;
     }
-    if (hovered && ui->mpressed[CUI_MOUSE_RIGHT]) r.right_clicked = true;
     r.active = ui->active == id;
     r.pressed = r.active && (ui->mdown[CUI_MOUSE_LEFT] || ui->mpressed[CUI_MOUSE_LEFT]) && (hovered || (flags & CUI_IF_DRAG));
-    if (ui->active == id && ui->mreleased[CUI_MOUSE_LEFT]) {
-        r.released = true;
-        if (hovered) r.clicked = true;
-    }
+    if (ui->active == id && ui->mreleased[CUI_MOUSE_LEFT] && hovered) r.clicked = true;
     bool modal_covered = false;
     bool covered = cui__layer_state(ui, &modal_covered);   /* an open popup or modal above this control owns the keyboard */
     r.focused = ui->focus == id && !modal_covered;
@@ -696,14 +691,13 @@ cui_interact cui__interact(cui_ctx *ui, cui_id id, int flags) {
             r.keyboard_activate = true;
         }
     }
-    if (hovered && ui->active == 0) ui->hover_id_for_tooltip = id;
     return r;
 }
 
 void cui__mark_interactive(cui_ctx *ui, int node, int flags) {
+    (void)flags;
     cui_node *n = cui__node(ui, node);
     n->flags |= CUI_NF_INTERACTIVE;
-    if (flags & CUI_IF_FOCUSABLE) n->flags |= CUI_NF_FOCUSABLE;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -887,7 +881,6 @@ void cui_begin_frame(cui_ctx *ui, float dt) {
     ui->current_layer = 0;
     ui->last_node = -1;
     ui->last_id = 0;
-    ui->hover_id_for_tooltip = 0;
     ui->edit = NULL;
 
     int root = cui__node_new(ui, cui__hash_str("#root", 0));

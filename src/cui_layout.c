@@ -135,7 +135,6 @@ int cui__float_begin(cui_ctx *ui, cui_id id, int z, cui_id anchor, int placement
     n->placement = (uint8_t)placement;
     n->offset = offset;
     CUI__GROW(ui, ui->float_roots, ui->float_count, ui->float_cap, 1);
-    n->root_index = ui->float_count;
     ui->float_roots[ui->float_count++] = i;
     cui__open(ui, i);
     if (ui->layer_depth < 32) ui->layer_stack[ui->layer_depth++] = ui->current_layer;
@@ -944,7 +943,7 @@ static void cui__add_hit(cui_ctx *ui, cui_id id, cui_rect r, uint32_t flags) {
     if (r.w <= 0 || r.h <= 0) return;
     CUI__GROW(ui, ui->hits, ui->hit_count, ui->hit_cap, 1);
     cui_hit *h = &ui->hits[ui->hit_count++];
-    h->id = id; h->rect = r; h->flags = flags; h->layer = ui->current_layer; h->order = ui->hit_count;
+    h->id = id; h->rect = r; h->flags = flags; h->layer = ui->current_layer;
 }
 
 static cui_rect cui__xform_rect(cui_ctx *ui, cui_rect r) {

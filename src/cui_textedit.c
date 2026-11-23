@@ -823,7 +823,6 @@ int cui__text_field(cui_ctx *ui, cui_id id, char *buf, size_t cap, const cui_inp
     cui_interact rf = cui__interact(ui, id, CUI_IF_FOCUSABLE | CUI_IF_TEXT | CUI_IF_DRAG);
     cui_pop_disabled(ui);
     if (rf.hovered) cui__set_cursor(ui, CUI_CURSOR_TEXT);
-    bool was_focused = ui->focus == id;
     float size = cui__fs(ui, o->font_size > 0 ? o->font_size : o->size == CUI_SIZE_SM ? ui->theme.text_sm : ui->theme.text_body);
     cui_font font = CUI_FONT_BODY;
     if (ui->tf_override) {   /* inline edit: type that matches the text it replaces */
@@ -851,7 +850,6 @@ int cui__text_field(cui_ctx *ui, cui_id id, char *buf, size_t cap, const cui_inp
     if (er.blurred) flags |= CUI_BLURRED;
     cui__tween(ui, &e->hover, rf.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
     cui__tween(ui, &e->focus, (ui->focus == id) ? 1.0f : 0.0f, CUI__T_FOCUS);
-    (void)was_focused;
 
     int len = (int)strlen(buf);
     bool has_error = o->error && *o->error;
@@ -1052,9 +1050,6 @@ bool cui_number_ex(cui_ctx *ui, const char *id_str, double *value, double min, d
     memset(&io, 0, sizeof io);
     io.disabled = o->disabled;
     int f = cui__text_field(ui, id, st->text, sizeof st->text, &io, false, CUI__FIELD_BOXED, NULL);
-    cui_node *box = &ui->nodes[ui->last_node];
-    (void)box;
-    /* find the field node (id) to add steppers inside its row */
     bool commit = (f & CUI_SUBMITTED) || (focused && ui->focus != id);
     if (f & CUI_CHANGED) {
         char *end = NULL;

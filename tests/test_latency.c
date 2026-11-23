@@ -20,9 +20,8 @@ static cui_ctx *latency_context(void) {
 
 static void test_timed_transitions(void) {
     CHECK(fabsf(cui__ease_value(0.275f, CUI__EASE_ENTER) - 0.8f) < 0.0001f);
-    CHECK(fabsf(cui__ease_value(0.275f, CUI__EASE_EXIT) - 0.8f) < 0.0001f);
     CHECK(cui__ease_value((1.0f / 60) / CUI__T_HOVER, CUI__EASE_ENTER) > 0.25f);
-    CHECK(cui__ease_value(0.05f / CUI__T_MODAL_EXIT, CUI__EASE_EXIT) > 0.5f);
+    CHECK(cui__ease_value(0.05f / CUI__T_MODAL_EXIT, CUI__EASE_ENTER) > 0.5f);
     CHECK(CUI__T_TAB == 0.15f && CUI__T_MENU == 0.15f);
     CHECK(fabsf(cui__ease_value(0.35f, CUI__EASE_STATE) - 0.5f) < 0.0001f);
     const float durations[] = { CUI__T_PRESS, CUI__T_HOVER, CUI__T_STATE, CUI__T_ICON,
@@ -88,7 +87,7 @@ static void test_timed_transitions(void) {
     cui_set_reduced_motion(ui, true);
     cui_begin_frame(ui, 0);
     CHECK(cui__transition(ui, &s, 1, CUI__T_DIALOG, CUI__EASE_ENTER) == 1);
-    CHECK(cui__transition(ui, &s, 0, CUI__T_MODAL_EXIT, CUI__EASE_EXIT) == 0);
+    CHECK(cui__transition(ui, &s, 0, CUI__T_MODAL_EXIT, CUI__EASE_ENTER) == 0);
     cui_end_frame(ui);
     cui_destroy(ui);
 }

@@ -290,21 +290,16 @@ static bool cui__syntax_word(const char *const *list, const char *s, int n, bool
 static bool cui__syntax_at(const char *s, int n, int i, const char *delimiter, bool fold) {
     if (!delimiter) return false;
     size_t len = strlen(delimiter);
-    if (len && delimiter[len - 1] == ' ') {   /* REM is a word, followed by whitespace or the line end. */
-        len--;
-        if (len > (size_t)(n - i) || !cui__syntax_equal(s + i, delimiter, (int)len, fold)) return false;
-        return len == (size_t)(n - i) || s[i + len] == ' ' || s[i + len] == '\t';
-    }
     return len <= (size_t)(n - i) && cui__syntax_equal(s + i, delimiter, (int)len, fold);
 }
 
 static int cui__syntax_string_end(const cui__lang *L, const char *s, int n, int i) {
-    char quote = s[i++], escape = L->string_escape ? L->string_escape : '\\';
+    char quote = s[i++];
     while (i < n) {
         if (s[i] == quote) {
             i++;
             if (!L->doubled_quotes || i == n || s[i] != quote) return i;
-        } else if (!L->literal_strings && s[i] == escape && i + 1 < n) i++;
+        } else if (!L->literal_strings && s[i] == '\\' && i + 1 < n) i++;
         i++;
     }
     return i;

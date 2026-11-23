@@ -123,7 +123,7 @@ uint32_t cui__hash_str(const char *s, uint32_t seed);
 /* ---- animation ---- */
 typedef struct cui_spring { float x, v; } cui_spring;
 typedef struct cui_transition { float x, from, target, elapsed; } cui_transition;
-typedef enum { CUI__EASE_ENTER, CUI__EASE_EXIT, CUI__EASE_STATE, CUI__EASE_FEEDBACK = CUI__EASE_ENTER } cui__ease;
+typedef enum { CUI__EASE_ENTER, CUI__EASE_STATE, CUI__EASE_FEEDBACK = CUI__EASE_ENTER } cui__ease;
 bool cui__key_action(cui_ctx *ui);  /* a key press in this frame, without competing pointer input */
 float cui__animation_dt(cui_ctx *ui);  /* a new transition must not consume time spent idle */
 float cui__spring(cui_ctx *ui, cui_spring *s, float target, float duration, float bounce);
@@ -157,7 +157,6 @@ float cui__transition(cui_ctx *ui, cui_transition *s, float target, float durati
 #define CUI__SPRING_ENTER  CUI__T_ENTER, 0.0f
 #define CUI__ENTER_SCALE 0.98f   /* floating layers grow from here */
 #define CUI__PRESS       0.98f   /* buttons, chips, tiles */
-#define CUI__PRESS_WIDE  0.98f   /* rows and cards: wide targets travel further at the same scale */
 #define CUI__DISABLED    0.45f   /* opacity of anything disabled */
 /* Radius steps derived from the theme, so a custom scale carries everywhere */
 #define CUI__R_ITEM(ui)    CUI_MAX(6.0f, (ui)->theme.radius_panel - 6.0f)   /* rows inside a panel */
@@ -217,7 +216,7 @@ void cui__fonts_upload(cui_ctx *ui);
 cui_font cui__resolve_font(cui_ctx *ui, cui_font f);
 
 /* ---- draw list ---- */
-typedef struct cui_xform { float scale, ox, oy, alpha, tx, ty; } cui_xform;
+typedef struct cui_xform { float scale, ox, oy, alpha; } cui_xform;
 
 typedef struct cui_draw_list {
     cui_vertex *vtx; int vtx_count, vtx_cap;
@@ -254,8 +253,6 @@ enum {
     CUI_NF_BLOCKER     = 1 << 6,   /* blocks input to everything below (modal scrim) */
     CUI_NF_WRAP        = 1 << 7,
     CUI_NF_TABULAR     = 1 << 8,
-    CUI_NF_FOCUSABLE   = 1 << 9,
-    CUI_NF_SCROLLBAR   = 1 << 10,
     CUI_NF_HIT_OPAQUE  = 1 << 11,  /* catches clicks (e.g. popover background) */
     CUI_NF_PAINT_AFTER = 1 << 12,  /* paint callback runs after children */
     CUI_NF_ABSOLUTE    = 1 << 13,  /* positioned at (fx, fy) inside the parent, out of flow */
@@ -323,9 +320,7 @@ typedef struct cui_node {
     cui_id layer_id;          /* logical layer id even when rn->id is overwritten for a scrim */
     uint8_t placement;
     float offset;             /* distance from anchor */
-    float fx, fy;             /* explicit position when anchor == 0 and fpos set */
-    bool fpos;
-    int root_index;           /* order among floating roots */
+    float fx, fy;             /* explicit position when anchor == 0 */
 
     /* scroll */
     float scroll_x, scroll_y;
@@ -414,11 +409,10 @@ typedef struct cui_hit {
     cui_rect rect;
     uint32_t flags;
     cui_id layer;
-    int order;
 } cui_hit;
 
 typedef struct cui_interact {
-    bool hovered, pressed, clicked, right_clicked, double_clicked, focused, active, released, keyboard_activate;
+    bool hovered, pressed, clicked, double_clicked, focused, active, keyboard_activate;
     bool focus_visible;
 } cui_interact;
 
@@ -427,7 +421,6 @@ cui_interact cui__interact(cui_ctx *ui, cui_id id, int flags);
 void cui__mark_interactive(cui_ctx *ui, int node, int flags);
 void cui__set_cursor(cui_ctx *ui, cui_cursor c);
 void cui__wakeup_after(cui_ctx *ui, float seconds);
-bool cui__is_layer_open(cui_ctx *ui, cui_id layer);
 bool cui__layer_covered(cui_ctx *ui);
 
 /* ---- popups ---- */
@@ -435,14 +428,12 @@ typedef struct cui_popup {
     cui_id id;
     cui_id parent;            /* cascading menu parent, 0 for a root popup */
     cui_id anchor;
-    cui_rect anchor_rect;
     bool open;
     bool at_mouse;
     cui_vec2 mouse;
     uint64_t opened_frame;
     int z;                     /* stacking order: later opens are on top */
     uint64_t last_frame;
-    float t;                   /* open animation 0..1 */
     cui_transition s;
 } cui_popup;
 
@@ -454,7 +445,7 @@ typedef struct cui_toast_item {
     cui_tone tone;
     float duration, age;
     double updated;           /* last age update; creation does not consume the preceding idle gap */
-    bool dismissed, action_clicked, hovered_pause, show_timer;
+    bool dismissed, action_clicked, show_timer;
     cui_transition enter;      /* 0..1 appear */
     cui_spring y;              /* stacked position */
     cui_spring sx;             /* swipe offset; right dismisses */
@@ -527,8 +518,6 @@ struct cui_ctx {
     cui_id active;                  /* item being pressed/dragged */
     cui_id focus;                   /* keyboard focus */
     bool focus_visible;             /* focus came from the keyboard */
-    cui_id focus_next_request;
-    int focus_move;                 /* +1/-1 tab navigation requested */
     cui_id *focus_order; int focus_count, focus_cap;
     cui_id *prev_focus_order; int prev_focus_count, prev_focus_cap;
     cui_id *focus_layers; int focus_layers_cap;          /* layer of each focus entry */
@@ -536,7 +525,6 @@ struct cui_ctx {
     cui_id modal_layer, prev_modal_layer;               /* topmost open modal */
     int modal_z, prev_modal_z;
     bool edit_prev;                                     /* a text field had focus last frame */
-    cui_id hover_id_for_tooltip;
     double hover_start;
     cui_id layer_stack[32]; int layer_depth;   /* current floating layer while building */
     cui_id current_layer;
@@ -563,7 +551,6 @@ struct cui_ctx {
     cui_theme target_theme;
     cui_theme_mode mode;
     cui_accent accent;
-    bool reduced_motion;
     float theme_t;              /* theme transition progress */
     cui_theme from_theme;
     const cui_strings *strings; /* the app's text for another language, or NULL (cui_strings.c) */
@@ -595,16 +582,9 @@ struct cui_ctx {
 
     /* widgets */
     cui_popup popups[32]; int popup_count;
-    cui_id open_menu_stack[8]; int open_menu_depth;
     cui_toast_item toasts[CUI_MAX_TOASTS]; int toast_count;
     int toast_next_handle;
-    cui_id dialog_stack[8]; int dialog_depth;
-    cui_id nav_group_last[8];
-    int tooltip_node;
-    const char *tooltip_text;
     cui_id tooltip_id;
-    cui_rect tooltip_rect;
-    cui_id tree_last_clicked;
     bool tree_clicked;
     /* text editing */
     struct cui_edit_state *edit;   /* edit state of the focused text field */
@@ -692,7 +672,6 @@ struct cui_webview_handle {
 void cui__widgets_begin_frame(cui_ctx *ui);
 void cui__widgets_end_frame(cui_ctx *ui);   /* toasts, tooltips */
 void cui__tooltip_passive(cui_ctx *ui, cui_id anchor, const char *text);   /* hover by rect, for things that are not interactive */
-void cui__overlay_end_frame(cui_ctx *ui);
 float cui__control_height(cui_ctx *ui, cui_control_size s);
 cui_popup *cui__popup_get(cui_ctx *ui, cui_id id, bool create);
 bool cui__popup_begin(cui_ctx *ui, cui_id id, cui_id anchor, int placement, float width, float pad, float gap, bool menu);
@@ -784,7 +763,6 @@ typedef struct {
     const char *const *kw, *const *types;
     const char *line_comment, *line_comment2, *block_start, *block_end;
     int mode;
-    char string_escape;
     bool hash_preproc, backtick, no_caps_types, plain, case_insensitive, doubled_quotes, hyphen_words, char_quotes, no_single_quotes, literal_strings;
 } cui__lang;
 typedef struct { int start, len; uint8_t kind; } cui__tok;

@@ -1,7 +1,6 @@
 /* Ownership and content submission shared by the native browser engines. */
 #include "cui_webview.h"
 
-#ifdef CUI_WEBVIEW
 static bool cui__webview_utf8(const char *text) {
     if (!text) return false;
     size_t len = strlen(text);
@@ -82,10 +81,8 @@ void cui__webview_claim_focus(cui__webview *v) {
     ui->focus_visible = false;
     cui_request_redraw(ui);
 }
-#endif
 
 cui_webview_handle *cui_app_webview_create(cui_app *app) {
-#ifdef CUI_WEBVIEW
     app = cui__app_or_current(app);
     if (!app) return NULL;
     cui__webview *v = calloc(1, sizeof *v);
@@ -99,10 +96,6 @@ cui_webview_handle *cui_app_webview_create(cui_app *app) {
     app->webviews.destroy = cui__webviews_destroy;
     if (!strcmp(cui_app_backend(app), "x11")) app->webviews.pump = cui__webview_native_pump;
     return &v->surface;
-#else
-    (void)app;
-    return NULL;
-#endif
 }
 
 void cui_webview_destroy(cui_webview_handle *view) {
@@ -115,7 +108,6 @@ cui_webview_status cui_webview_get_status(const cui_webview_handle *view) {
 
 static bool cui__webview_submit(cui_webview_handle *view, const char *text, bool html,
     const cui_webview_request_opts *opts) {
-#ifdef CUI_WEBVIEW
     if (!view || view->dead || !cui__webview_utf8(text)) return false;
     int count = opts ? opts->header_count : 0;
     if (count < 0 || (count && !opts->headers) || (size_t)count > SIZE_MAX / sizeof(cui_webview_header)) return false;
@@ -146,10 +138,6 @@ static bool cui__webview_submit(cui_webview_handle *view, const char *text, bool
 invalid_headers:
     cui__webview_headers_free(headers, count);
     return false;
-#else
-    (void)view; (void)text; (void)html; (void)opts;
-    return false;
-#endif
 }
 
 bool cui_webview_navigate(cui_webview_handle *view, const char *url) {
@@ -176,15 +164,10 @@ bool cui_webview_set_html(cui_webview_handle *view, const char *html) {
 }
 
 static bool cui__webview_history(cui_webview_handle *view, bool forward, bool move) {
-#ifdef CUI_WEBVIEW
     if (cui_webview_get_status(view) != CUI_WEBVIEW_READY) return false;
     bool ok = cui__webview_native_history((cui__webview *)view, forward, move);
     if (ok && move) cui_request_redraw(view->ui);
     return ok;
-#else
-    (void)view; (void)forward; (void)move;
-    return false;
-#endif
 }
 
 bool cui_webview_can_go_back(cui_webview_handle *view) { return cui__webview_history(view, false, false); }
@@ -193,26 +176,17 @@ bool cui_webview_go_back(cui_webview_handle *view) { return cui__webview_history
 bool cui_webview_go_forward(cui_webview_handle *view) { return cui__webview_history(view, true, true); }
 
 void cui_webview_set_event_handler(cui_webview_handle *view, cui_webview_event_fn handler, void *user) {
-#ifdef CUI_WEBVIEW
     if (view && !view->dead) { cui__webview *v = (cui__webview *)view; v->handler = handler; v->handler_user = user; }
-#else
-    (void)view; (void)handler; (void)user;
-#endif
 }
 
 cui_webview_load_info cui_webview_get_load_info(const cui_webview_handle *view) {
     cui_webview_load_info info = { .url = "", .error = "" };
-#ifdef CUI_WEBVIEW
     if (view && !view->dead) info = ((const cui__webview *)view)->load;
-#else
-    (void)view;
-#endif
     if (!info.url) info.url = "";
     if (!info.error) info.error = "";
     return info;
 }
 
-#ifdef CUI_WEBVIEW
 static void cui__webview_redraw(cui__webview *v) {
     bool wake = !cui_needs_redraw(v->surface.ui);
     cui_request_redraw(v->surface.ui);
@@ -260,21 +234,15 @@ void cui__webview_emit(cui__webview *v, cui_webview_event_type type, const char 
     if (v->handler) v->handler(&v->surface, &event, v->handler_user);
     free(event_url); free(event_message);
 }
-#endif
 
 void cui_webview_set_navigation_handler(cui_webview_handle *view, cui_webview_navigation_fn handler, void *user) {
-#ifdef CUI_WEBVIEW
     if (view && !view->dead) {
         cui__webview *v = (cui__webview *)view;
         v->navigation_handler = handler; v->navigation_user = user;
     }
-#else
-    (void)view; (void)handler; (void)user;
-#endif
 }
 
 bool cui_webview_add_startup_script(cui_webview_handle *view, const char *script, cui_webview_result_fn callback, void *user) {
-#ifdef CUI_WEBVIEW
     if (cui_webview_get_status(view) != CUI_WEBVIEW_READY || !cui__webview_utf8(script)) return false;
     static const char prefix[] = "if(window===window.top){\n", suffix[] = "\n}";
     size_t len = strlen(script);
@@ -287,24 +255,14 @@ bool cui_webview_add_startup_script(cui_webview_handle *view, const char *script
     bool ok = cui__webview_native_startup_script((cui__webview *)view, guarded, callback, user);
     free(guarded);
     return ok;
-#else
-    (void)view; (void)script; (void)callback; (void)user;
-    return false;
-#endif
 }
 
 bool cui_webview_eval(cui_webview_handle *view, const char *script, cui_webview_result_fn callback, void *user) {
-#ifdef CUI_WEBVIEW
     if (cui_webview_get_status(view) != CUI_WEBVIEW_READY || !cui__webview_utf8(script)) return false;
     return cui__webview_native_eval((cui__webview *)view, script, callback, user);
-#else
-    (void)view; (void)script; (void)callback; (void)user;
-    return false;
-#endif
 }
 
 bool cui_webview_set_user_agent(cui_webview_handle *view, const char *user_agent) {
-#ifdef CUI_WEBVIEW
     if (user_agent && !*user_agent) user_agent = NULL;
     if (!view || view->dead || (user_agent && !cui__webview_utf8(user_agent))) return false;
     for (const unsigned char *p = (const unsigned char *)user_agent; p && *p; p++)
@@ -319,28 +277,14 @@ bool cui_webview_set_user_agent(cui_webview_handle *view, const char *user_agent
     if (!ok) { v->user_agent = old; free(copy); }
     else free(old);
     return ok;
-#else
-    (void)view; (void)user_agent;
-    return false;
-#endif
 }
 
 static bool cui__webview_control(cui_webview_handle *view, bool stop) {
-#ifdef CUI_WEBVIEW
     return cui_webview_get_status(view) == CUI_WEBVIEW_READY && cui__webview_native_control((cui__webview *)view, stop);
-#else
-    (void)view; (void)stop;
-    return false;
-#endif
 }
 bool cui_webview_reload(cui_webview_handle *view) { return cui__webview_control(view, false); }
 bool cui_webview_stop(cui_webview_handle *view) { return cui__webview_control(view, true); }
 
 bool cui_webview_clear_cookies(cui_webview_handle *view, cui_webview_result_fn callback, void *user) {
-#ifdef CUI_WEBVIEW
     return cui_webview_get_status(view) == CUI_WEBVIEW_READY && cui__webview_native_clear_cookies((cui__webview *)view, callback, user);
-#else
-    (void)view; (void)callback; (void)user;
-    return false;
-#endif
 }

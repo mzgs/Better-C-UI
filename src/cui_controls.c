@@ -773,7 +773,7 @@ bool cui_nav_item_ex(cui_ctx *ui, const char *label, const cui_nav_opts *o) {
     cui__tween(ui, &st->hover, r.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
     cui__tween(ui, &st->focus, r.focus_visible ? 1.0f : 0.0f, CUI__T_FOCUS);
     if (st->press.x == 0) st->press.x = 1;
-    cui__transition(ui, &st->press, r.pressed ? CUI__PRESS_WIDE : 1.0f, CUI__T_PRESS, CUI__EASE_FEEDBACK);
+    cui__transition(ui, &st->press, r.pressed ? CUI__PRESS : 1.0f, CUI__T_PRESS, CUI__EASE_FEEDBACK);
     bool first = g->frame != ui->frame;
     if (first) {
         g->frame = ui->frame;
