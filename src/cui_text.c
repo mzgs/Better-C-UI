@@ -98,8 +98,7 @@ static cui_shaped_paragraph *cui__paragraph(cui_ctx *ui, const char *text, int l
 #define CUI__EMBEDDED(n) extern const unsigned char n[]; extern const unsigned int n##_size, n##_packed;
 CUI__EMBEDDED(cui_font_inter_regular)
 CUI__EMBEDDED(cui_font_inter_medium)
-CUI__EMBEDDED(cui_font_geist_medium)
-CUI__EMBEDDED(cui_font_geist_mono)
+CUI__EMBEDDED(cui_font_jetbrains_mono)
 CUI__EMBEDDED(cui_font_lucide)
 #endif
 
@@ -115,6 +114,8 @@ struct cui_font_data {
     float ascent, descent, line_gap;   /* em units (fractions of the font size) */
     float cap_height;
     bool is_icon;
+    bool is_system;
+    bool is_mono;
     int fallbacks[4];
     int fallback_count;
     int gi_ascii[128];
@@ -167,11 +168,12 @@ static void cui__font_prepare(cui_font_data *fd) {
     }
 }
 
-cui_font cui_font_load_memory(cui_ctx *ui, const void *data, size_t size, bool copy) {
+static cui_font cui__font_load_memory_ex(cui_ctx *ui, const void *data, size_t size, bool copy, bool clear_shape_cache) {
     if (!data || size < 12) return -1;
     unsigned char *bytes = (unsigned char *)data;
     if (copy) {
         bytes = cui__alloc(ui, size);
+        if (!bytes) return -1;
         memcpy(bytes, data, size);
     }
     stbtt_fontinfo info;
@@ -181,7 +183,13 @@ cui_font cui_font_load_memory(cui_ctx *ui, const void *data, size_t size, bool c
         return -1;
     }
 #ifdef CUI_TEXT_SHAPING
-    cui__shape_cache_clear(ui);
+    if (clear_shape_cache) cui__shape_cache_clear(ui);
+    else if (ui->shape_cache_count > 0) {
+        ui->shape_cache_dirty = true;
+        ui->settle_frames = CUI_MAX(ui->settle_frames, 1);
+    }
+#else
+    (void)clear_shape_cache;
 #endif
     CUI__GROW(ui, ui->fonts, ui->font_count, ui->font_cap, 1);
     cui_font_data *fd = &ui->fonts[ui->font_count];
@@ -197,21 +205,30 @@ cui_font cui_font_load_memory(cui_ctx *ui, const void *data, size_t size, bool c
     return CUI__USER_FONT_BASE + ui->font_count++;
 }
 
-cui_font cui_font_load_file(cui_ctx *ui, const char *path) {
+cui_font cui_font_load_memory(cui_ctx *ui, const void *data, size_t size, bool copy) {
+    return cui__font_load_memory_ex(ui, data, size, copy, true);
+}
+
+static cui_font cui__font_load_file_ex(cui_ctx *ui, const char *path, size_t max_bytes, bool clear_shape_cache) {
+    if (!path) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
     long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (n <= 0) { fclose(f); return -1; }
+    if (fseek(f, 0, SEEK_SET) != 0 || n < 12 || (max_bytes && (size_t)n > max_bytes)) { fclose(f); return -1; }
     unsigned char *buf = cui__alloc(ui, (size_t)n);
+    if (!buf) { fclose(f); return -1; }
     size_t got = fread(buf, 1, (size_t)n, f);
     fclose(f);
     if (got != (size_t)n) { cui__free(ui, buf); return -1; }
-    cui_font id = cui_font_load_memory(ui, buf, (size_t)n, false);
+    cui_font id = cui__font_load_memory_ex(ui, buf, (size_t)n, false, clear_shape_cache);
     if (id < 0) { cui__free(ui, buf); return -1; }
     ui->fonts[id - CUI__USER_FONT_BASE].owned = true;
     return id;
+}
+
+cui_font cui_font_load_file(cui_ctx *ui, const char *path) {
+    return cui__font_load_file_ex(ui, path, 0, true);
 }
 
 void cui_font_set_role(cui_ctx *ui, cui_font role, cui_font font) {
@@ -226,9 +243,10 @@ void cui_font_set_role(cui_ctx *ui, cui_font role, cui_font font) {
 }
 
 void cui_font_add_fallback(cui_ctx *ui, cui_font font, cui_font fallback) {
-    cui_font_data *fd = cui__fd(ui, cui__resolve_font(ui, font));
+    int fi = cui__resolve_font(ui, font);
+    cui_font_data *fd = cui__fd(ui, fi);
     int fb = cui__resolve_font(ui, fallback);
-    if (!fd || fd->fallback_count >= 4 || fb < 0) return;
+    if (!fd || fd->fallback_count >= 4 || fb < 0 || fb == fi) return;
 #ifdef CUI_TEXT_SHAPING
     cui__shape_cache_clear(ui);
 #endif
@@ -244,13 +262,14 @@ void cui__fonts_init(cui_ctx *ui, bool defaults) {
     for (int i = 0; i < 5; i++) ui->roles[i] = -1;
 #ifndef CUI_NO_DEFAULT_FONTS
     if (defaults) {
-        const unsigned char *data[5] = { cui_font_inter_regular, cui_font_inter_medium, cui_font_geist_medium,
-                                         cui_font_geist_mono, cui_font_lucide };
-        unsigned int size[5] = { cui_font_inter_regular_size, cui_font_inter_medium_size, cui_font_geist_medium_size,
-                                 cui_font_geist_mono_size, cui_font_lucide_size };
-        unsigned int packed[5] = { cui_font_inter_regular_packed, cui_font_inter_medium_packed, cui_font_geist_medium_packed,
-                                   cui_font_geist_mono_packed, cui_font_lucide_packed };
-        for (int i = 0; i < 5; i++) {
+        const unsigned char *data[4] = { cui_font_inter_regular, cui_font_inter_medium,
+                                         cui_font_jetbrains_mono, cui_font_lucide };
+        unsigned int size[4] = { cui_font_inter_regular_size, cui_font_inter_medium_size,
+                                 cui_font_jetbrains_mono_size, cui_font_lucide_size };
+        unsigned int packed[4] = { cui_font_inter_regular_packed, cui_font_inter_medium_packed,
+                                   cui_font_jetbrains_mono_packed, cui_font_lucide_packed };
+        const int role_map[4] = { 0, 1, 3, 4 };
+        for (int i = 0; i < 4; i++) {
             /* the embedded fonts are compressed; unpack each into a buffer the font owns */
             unsigned char *buf = cui__alloc(ui, size[i]);
             cui_font f = -1;
@@ -258,11 +277,11 @@ void cui__fonts_init(cui_ctx *ui, bool defaults) {
                 f = cui_font_load_memory(ui, buf, size[i], false);
             if (f >= 0) ui->fonts[f - CUI__USER_FONT_BASE].owned = true;
             else cui__free(ui, buf);
-            ui->roles[i] = f >= 0 ? f - CUI__USER_FONT_BASE : -1;
+            ui->roles[role_map[i]] = f >= 0 ? f - CUI__USER_FONT_BASE : -1;
         }
+        ui->roles[2] = ui->roles[1];   /* CUI_FONT_DISPLAY uses Inter Medium */
         if (ui->roles[4] >= 0) ui->fonts[ui->roles[4]].is_icon = true;
-        /* Geist and Geist Mono fall back to Inter for characters they lack */
-        cui_font_add_fallback(ui, CUI_FONT_DISPLAY, CUI_FONT_MEDIUM);
+        /* Mono falls back to Inter for characters it lacks */
         cui_font_add_fallback(ui, CUI_FONT_MONO, CUI_FONT_BODY);
     }
 #else
@@ -310,6 +329,184 @@ static int cui__glyph_index(cui_font_data *fd, uint32_t cp) {
     return stbtt_FindGlyphIndex(&fd->info, (int)cp);
 }
 
+#if !defined(__wasm__) && !defined(__EMSCRIPTEN__) && !defined(CUI_NO_FILESYSTEM)
+enum {
+    CUI__SF_GENERAL = 0,
+    CUI__SF_MONO,
+    CUI__SF_SYMBOLS,
+    CUI__SF_ARABIC,
+    CUI__SF_HEBREW,
+    CUI__SF_INDIC,
+    CUI__SF_THAI,
+    CUI__SF_GEORGIAN,
+    CUI__SF_ARMENIAN,
+    CUI__SF_CJK,
+    CUI__SF_HANGUL,
+    CUI__SF_PAN
+};
+
+typedef struct { uint8_t group; const char *path; } cui__sysfont_entry;
+
+static const cui__sysfont_entry cui__sysfont_table[] = {
+#if defined(__APPLE__)
+    { CUI__SF_MONO,     "/System/Library/Fonts/Menlo.ttc" },
+    { CUI__SF_MONO,     "/System/Library/Fonts/Monaco.ttf" },
+    { CUI__SF_GENERAL,  "/System/Library/Fonts/SFNS.ttf" },
+    { CUI__SF_GENERAL,  "/System/Library/Fonts/Helvetica.ttc" },
+    { CUI__SF_GENERAL,  "/System/Library/Fonts/Supplemental/Arial.ttf" },
+    { CUI__SF_GENERAL,  "/System/Library/Fonts/LucidaGrande.ttc" },
+    { CUI__SF_SYMBOLS,  "/System/Library/Fonts/Apple Symbols.ttf" },
+    { CUI__SF_SYMBOLS,  "/System/Library/Fonts/Apple Braille.ttf" },
+    { CUI__SF_ARABIC,   "/System/Library/Fonts/SFArabic.ttf" },
+    { CUI__SF_ARABIC,   "/System/Library/Fonts/GeezaPro.ttc" },
+    { CUI__SF_HEBREW,   "/System/Library/Fonts/SFHebrew.ttf" },
+    { CUI__SF_HEBREW,   "/System/Library/Fonts/ArialHB.ttc" },
+    { CUI__SF_INDIC,    "/System/Library/Fonts/Kohinoor.ttc" },
+    { CUI__SF_INDIC,    "/System/Library/Fonts/KohinoorBangla.ttc" },
+    { CUI__SF_INDIC,    "/System/Library/Fonts/KohinoorGujarati.ttc" },
+    { CUI__SF_INDIC,    "/System/Library/Fonts/KohinoorTelugu.ttc" },
+    { CUI__SF_INDIC,    "/System/Library/Fonts/MuktaMahee.ttc" },
+    { CUI__SF_INDIC,    "/System/Library/Fonts/NotoSansKannada.ttc" },
+    { CUI__SF_INDIC,    "/System/Library/Fonts/Supplemental/Tamil Sangam MN.ttc" },
+    { CUI__SF_THAI,     "/System/Library/Fonts/ThonburiUI.ttc" },
+    { CUI__SF_THAI,     "/System/Library/Fonts/Supplemental/Ayuthaya.ttf" },
+    { CUI__SF_GEORGIAN, "/System/Library/Fonts/SFGeorgian.ttf" },
+    { CUI__SF_ARMENIAN, "/System/Library/Fonts/SFArmenian.ttf" },
+    { CUI__SF_CJK,      "/System/Library/Fonts/Hiragino Sans GB.ttc" },
+    { CUI__SF_HANGUL,   "/System/Library/Fonts/AppleSDGothicNeo.ttc" },
+    { CUI__SF_PAN,      "/System/Library/Fonts/Supplemental/Arial Unicode.ttf" },
+#elif defined(_WIN32)
+    { CUI__SF_MONO,     "consola.ttf" },
+    { CUI__SF_MONO,     "CascadiaMono.ttf" },
+    { CUI__SF_MONO,     "lucon.ttf" },
+    { CUI__SF_GENERAL,  "segoeui.ttf" },
+    { CUI__SF_GENERAL,  "arial.ttf" },
+    { CUI__SF_GENERAL,  "tahoma.ttf" },
+    { CUI__SF_SYMBOLS,  "seguisym.ttf" },
+    { CUI__SF_SYMBOLS,  "cambria.ttc" },
+    { CUI__SF_INDIC,    "Nirmala.ttc" },
+    { CUI__SF_INDIC,    "mangal.ttf" },
+    { CUI__SF_THAI,     "leelawui.ttf" },
+    { CUI__SF_GEORGIAN, "sylfaen.ttf" },
+    { CUI__SF_CJK,      "YuGothR.ttc" },
+    { CUI__SF_CJK,      "msyh.ttc" },
+    { CUI__SF_CJK,      "msjh.ttc" },
+    { CUI__SF_CJK,      "meiryo.ttc" },
+    { CUI__SF_CJK,      "msgothic.ttc" },
+    { CUI__SF_HANGUL,   "malgun.ttf" },
+#else
+    { CUI__SF_MONO,     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf" },
+    { CUI__SF_MONO,     "/usr/share/fonts/TTF/DejaVuSansMono.ttf" },
+    { CUI__SF_MONO,     "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf" },
+    { CUI__SF_MONO,     "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf" },
+    { CUI__SF_MONO,     "/usr/share/fonts/noto/NotoSansMono-Regular.ttf" },
+    { CUI__SF_MONO,     "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf" },
+    { CUI__SF_GENERAL,  "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf" },
+    { CUI__SF_GENERAL,  "/usr/share/fonts/noto/NotoSans-Regular.ttf" },
+    { CUI__SF_GENERAL,  "/usr/share/fonts/google-noto/NotoSans-Regular.ttf" },
+    { CUI__SF_GENERAL,  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf" },
+    { CUI__SF_GENERAL,  "/usr/share/fonts/TTF/DejaVuSans.ttf" },
+    { CUI__SF_GENERAL,  "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf" },
+    { CUI__SF_GENERAL,  "/usr/share/fonts/truetype/freefont/FreeSans.ttf" },
+    { CUI__SF_GENERAL,  "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf" },
+    { CUI__SF_GENERAL,  "/usr/local/share/fonts/DejaVuSans.ttf" },
+    { CUI__SF_SYMBOLS,  "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf" },
+    { CUI__SF_SYMBOLS,  "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf" },
+    { CUI__SF_SYMBOLS,  "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf" },
+    { CUI__SF_ARABIC,   "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf" },
+    { CUI__SF_ARABIC,   "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf" },
+    { CUI__SF_HEBREW,   "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf" },
+    { CUI__SF_HEBREW,   "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf" },
+    { CUI__SF_INDIC,    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf" },
+    { CUI__SF_INDIC,    "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf" },
+    { CUI__SF_THAI,     "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf" },
+    { CUI__SF_THAI,     "/usr/share/fonts/noto/NotoSansThai-Regular.ttf" },
+    { CUI__SF_THAI,     "/usr/share/fonts/truetype/tlwg/Loma.ttf" },
+    { CUI__SF_GEORGIAN, "/usr/share/fonts/truetype/noto/NotoSansGeorgian-Regular.ttf" },
+    { CUI__SF_ARMENIAN, "/usr/share/fonts/truetype/noto/NotoSansArmenian-Regular.ttf" },
+    { CUI__SF_CJK,      "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc" },
+    { CUI__SF_CJK,      "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc" },
+    { CUI__SF_CJK,      "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc" },
+    { CUI__SF_CJK,      "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc" },
+    { CUI__SF_CJK,      "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc" },
+    { CUI__SF_PAN,      "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf" },
+#endif
+};
+
+typedef char cui__sysfont_table_fits_u64[(sizeof cui__sysfont_table / sizeof cui__sysfont_table[0] <= 64) ? 1 : -1];
+
+static bool cui__sysfont_skip(uint32_t cp) {
+    if (cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) || cp == 0xAD) return true;
+    if (cp >= 0x200B && cp <= 0x200F) return true;
+    if (cp == 0x2028 || cp == 0x2029 || (cp >= 0x202A && cp <= 0x202E)) return true;
+    if (cp >= 0x2060 && cp <= 0x206F) return true;
+    if (cp >= 0xD800 && cp <= 0xF8FF) return true;
+    if (cp >= 0xFDD0 && cp <= 0xFDEF) return true;
+    if (cp >= 0xFE00 && cp <= 0xFE0F) return true;
+    if (cp == 0xFEFF || cp > 0x10FFFF || (cp & 0xFFFEu) == 0xFFFEu) return true;
+    if (cp >= 0xE0100 && cp <= 0xE01EF) return true;
+    if (cp >= 0xF0000) return true;
+    return false;
+}
+
+static int cui__sysfont_script(uint32_t cp) {
+    if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) ||
+        (cp >= 0x08A0 && cp <= 0x08FF) || (cp >= 0xFB50 && cp <= 0xFDFF) ||
+        (cp >= 0xFE70 && cp <= 0xFEFF)) return CUI__SF_ARABIC;
+    if ((cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0xFB1D && cp <= 0xFB4F)) return CUI__SF_HEBREW;
+    if ((cp >= 0x0530 && cp <= 0x058F) || (cp >= 0xFB13 && cp <= 0xFB17)) return CUI__SF_ARMENIAN;
+    if ((cp >= 0x10A0 && cp <= 0x10FF) || (cp >= 0x1C90 && cp <= 0x1CBF) ||
+        (cp >= 0x2D00 && cp <= 0x2D2F)) return CUI__SF_GEORGIAN;
+    if (cp >= 0x0900 && cp <= 0x0DFF) return CUI__SF_INDIC;
+    if (cp >= 0x0E00 && cp <= 0x0EFF) return CUI__SF_THAI;
+    if ((cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0x3130 && cp <= 0x318F) ||
+        (cp >= 0xA960 && cp <= 0xA97F) || (cp >= 0xAC00 && cp <= 0xD7FF)) return CUI__SF_HANGUL;
+    if ((cp >= 0x2E80 && cp <= 0x312F) || (cp >= 0x3190 && cp <= 0x9FFF) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE4F) ||
+        (cp >= 0xFF00 && cp <= 0xFFEF) || (cp >= 0x20000 && cp <= 0x2FA1F)) return CUI__SF_CJK;
+    if ((cp >= 0x2100 && cp <= 0x2BFF) || (cp >= 0x1D000 && cp <= 0x1FAFF)) return CUI__SF_SYMBOLS;
+    return CUI__SF_GENERAL;
+}
+
+static bool cui__sysfont_probe_group(cui_ctx *ui, int group, uint32_t cp, cui_font *out_font, int *out_gi) {
+    size_t count = sizeof cui__sysfont_table / sizeof cui__sysfont_table[0];
+    for (size_t i = 0; i < count; i++) {
+        if ((int)cui__sysfont_table[i].group != group) continue;
+        uint64_t bit = (uint64_t)1 << i;
+        if (ui->sysfont_tried & bit) continue;
+        ui->sysfont_tried |= bit;
+        const char *path = cui__sysfont_table[i].path;
+#ifdef _WIN32
+        char win_path[320];
+        const char *win = getenv("WINDIR");
+        snprintf(win_path, sizeof win_path, "%s\\Fonts\\%s", win ? win : "C:\\Windows", path);
+        path = win_path;
+#endif
+        cui_font id = cui__font_load_file_ex(ui, path, (size_t)64 << 20, false);
+        if (id < 0) continue;
+        int fi = id - CUI__USER_FONT_BASE;
+        ui->fonts[fi].is_system = true;
+        ui->fonts[fi].is_mono = (group == CUI__SF_MONO);
+        int gi = cui__glyph_index(&ui->fonts[fi], cp);
+        if (gi) { *out_font = fi; *out_gi = gi; return true; }
+    }
+    return false;
+}
+
+static bool cui__sysfont_find(cui_ctx *ui, uint32_t cp, cui_font *out_font, int *out_gi) {
+    if (ui->no_system_fonts || cui__sysfont_skip(cp)) return false;
+    int script = cui__sysfont_script(cp);
+#ifdef _WIN32
+    if (script == CUI__SF_ARMENIAN) script = CUI__SF_GEORGIAN;
+#endif
+    if (cui__sysfont_probe_group(ui, script, cp, out_font, out_gi)) return true;
+    if (script == CUI__SF_HANGUL && cui__sysfont_probe_group(ui, CUI__SF_CJK, cp, out_font, out_gi)) return true;
+    if (script != CUI__SF_GENERAL && cui__sysfont_probe_group(ui, CUI__SF_GENERAL, cp, out_font, out_gi)) return true;
+    if (cui__sysfont_probe_group(ui, CUI__SF_PAN, cp, out_font, out_gi)) return true;
+    return false;
+}
+#endif
+
 static void cui__find_glyph(cui_ctx *ui, cui_font font, uint32_t cp, cui_font *out_font, int *out_gi) {
     cui_font_data *fd = cui__fd(ui, font);
     if (!fd) { *out_font = -1; *out_gi = 0; return; }
@@ -325,10 +522,36 @@ static void cui__find_glyph(cui_ctx *ui, cui_font font, uint32_t cp, cui_font *o
         int g2 = cui__glyph_index(&ui->fonts[icons], cp);
         if (g2) { *out_font = icons; *out_gi = g2; return; }
     }
+    /* Non-system fonts (embedded and user-loaded) take precedence over lazy OS fallbacks. */
     for (int i = 0; i < ui->font_count; i++) {
-        if (i == font || ui->fonts[i].is_icon) continue;
+        if (i == font || ui->fonts[i].is_icon || ui->fonts[i].is_system) continue;
         int g2 = cui__glyph_index(&ui->fonts[i], cp);
         if (g2) { *out_font = i; *out_gi = g2; return; }
+    }
+    if (!fd->is_icon) {
+        bool want_mono = (font == ui->roles[CUI_FONT_MONO]);
+        if (want_mono) {
+            for (int i = 0; i < ui->font_count; i++) {
+                if (!ui->fonts[i].is_system || !ui->fonts[i].is_mono) continue;
+                int g2 = cui__glyph_index(&ui->fonts[i], cp);
+                if (g2) { *out_font = i; *out_gi = g2; return; }
+            }
+#if !defined(__wasm__) && !defined(__EMSCRIPTEN__) && !defined(CUI_NO_FILESYSTEM)
+            if (!ui->no_system_fonts && !cui__sysfont_skip(cp)) {
+                int sc = cui__sysfont_script(cp);
+                if ((sc == CUI__SF_GENERAL || sc == CUI__SF_SYMBOLS) &&
+                    cui__sysfont_probe_group(ui, CUI__SF_MONO, cp, out_font, out_gi)) return;
+            }
+#endif
+        }
+        for (int i = 0; i < ui->font_count; i++) {
+            if (!ui->fonts[i].is_system || ui->fonts[i].is_mono) continue;
+            int g2 = cui__glyph_index(&ui->fonts[i], cp);
+            if (g2) { *out_font = i; *out_gi = g2; return; }
+        }
+#if !defined(__wasm__) && !defined(__EMSCRIPTEN__) && !defined(CUI_NO_FILESYSTEM)
+        if (cui__sysfont_find(ui, cp, out_font, out_gi)) return;
+#endif
     }
     *out_font = font;
     *out_gi = 0;
@@ -491,9 +714,9 @@ float cui__font_ascent(cui_ctx *ui, cui_font font, float size) {
 cui_text_metrics cui_measure_text(cui_ctx *ui, cui_font font, float size, const char *text, int len) {
     cui_text_metrics m;
     font = cui__resolve_font(ui, font);
-    cui_font_data *fd = cui__fd(ui, font);
     if (len < 0 && text) len = (int)strlen(text);
     m.width = cui__text_width_raw(ui, font, size, text, len, false);
+    cui_font_data *fd = cui__fd(ui, font);
     m.ascent = fd ? fd->ascent * size : size;
     m.descent = fd ? fd->descent * size : 0;
     m.line_height = size * 1.45f;
@@ -864,6 +1087,12 @@ static void cui__atlas_compact(cui_ctx *ui) {
 }
 
 void cui__fonts_begin_frame(cui_ctx *ui) {
+#ifdef CUI_TEXT_SHAPING
+    if (ui->shape_cache_dirty) {
+        ui->shape_cache_dirty = false;
+        cui__shape_cache_clear(ui);
+    }
+#endif
     if (!ui->atlas_reset_pending && ui->atlas_w > CUI_ATLAS_MIN && ui->frame - ui->atlas_check_frame >= CUI__ATLAS_KEEP) {
         ui->atlas_check_frame = ui->frame;
         cui__atlas_compact(ui);
@@ -915,7 +1144,7 @@ static uint32_t cui__shape_script(uint32_t cp) {
 
 static float cui__shape_run(cui_ctx *ui, cui_font font, float size, const char *text, int len,
                              bool tabular, bool draw, float x, float y, cui_color color, float max_x, cui__text_cluster *clusters, int *cluster_count) {
-    cui_font_data *base = &ui->fonts[font];
+    float base_ascent = ui->fonts[font].ascent;
     const char *paragraph = text;
     int plen = len, line_start = 0;
     if (ui->text_paragraph && (uintptr_t)text >= (uintptr_t)ui->text_paragraph &&
@@ -1061,7 +1290,7 @@ paint:
     }
     if (draw && isfinite(size) && size > 0) {
         float scale = ui->scale;
-        float baseline = roundf((y + base->ascent * size) * scale);
+        float baseline = roundf((y + base_ascent * size) * scale);
         for (int j = 0; j < cached->count; j++) {
             cui_shaped_glyph *sg = &cached->glyphs[j];
             float gx = sg->x;
@@ -1121,11 +1350,13 @@ static void cui__draw_run(cui_ctx *ui, cui_font font, float size, float x, float
     }
 #endif
     float s = ui->scale;
-    cui_font_data *base = &ui->fonts[font];
+    float base_ascent = ui->fonts[font].ascent;
+    float base_cap = ui->fonts[font].cap_height;
+    bool base_icon = ui->fonts[font].is_icon;
     /* baseline: center the font box in the line box (line box = size * 1.0 here;
      * callers pass the top of the font box) */
-    float baseline = y + base->ascent * size;
-    if (base->is_icon) baseline = y + size;
+    float baseline = y + base_ascent * size;
+    if (base_icon) baseline = y + size;
     float by_px = roundf(baseline * s);
     cui__glyph_iter it;
     cui__iter_init(&it, ui, font, size, text, len, tabular);
@@ -1141,7 +1372,7 @@ static void cui__draw_run(cui_ctx *ui, cui_font font, float size, float x, float
         cui_font_data *gfd = &ui->fonts[it.gfont];
         if (gfd->is_icon && it.gfont != font) {
             /* inline icon: vertically center on cap height */
-            float center = baseline - base->cap_height * size * 0.5f;
+            float center = baseline - base_cap * size * 0.5f;
             gy = roundf((center + it.gsize * 0.5f) * s);
         } else if (gfd->is_icon) {
             gy = roundf((y + size) * s);

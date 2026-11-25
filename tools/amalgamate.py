@@ -16,7 +16,7 @@ become macros the app can set before the implementation:
     CUI_NO_APP              no window layer (cui_app_*): you bring the window and renderer
     CUI_PLATFORM_SDL2       window layer on SDL2 instead of the system's own
     CUI_PLATFORM_GLFW       window layer on GLFW
-    CUI_NO_DEFAULT_FONTS    leave out Inter, Geist and Lucide (about 180 KB)
+    CUI_NO_DEFAULT_FONTS    leave out Inter, JetBrains Mono and Lucide (about 170 KB)
     CUI_NO_STB_IMAGE        leave out PNG and JPEG loading
     CUI_TEXT_SHAPING        Arabic-script shaping and bidi
 
@@ -137,7 +137,7 @@ def banner(what):
 def licenses():
     parts = []
     for rel in ["LICENSE", "third_party/LICENSE-Unicode.txt",
-                "assets/fonts/LICENSE-Inter.txt", "assets/fonts/LICENSE-Geist.txt", "assets/fonts/LICENSE-Lucide.txt"]:
+                "assets/fonts/LICENSE-Inter.txt", "assets/fonts/LICENSE-JetBrainsMono.txt", "assets/fonts/LICENSE-Lucide.txt"]:
         p = os.path.join(ROOT, rel)
         if os.path.isfile(p):
             with open(p, encoding="utf-8") as f:

@@ -235,6 +235,7 @@ cui_ctx *cui_create(const cui_ctx_desc *desc) {
     ui->settle_frames = 2;
     ui->toast_next_handle = 1;
     cui__theme_init(ui, d.theme, d.accent);
+    ui->no_system_fonts = d.no_system_fonts;
     cui__fonts_init(ui, !d.no_default_fonts);
     return ui;
 }

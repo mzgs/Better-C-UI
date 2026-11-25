@@ -7706,6 +7706,96 @@ static void test_emoji_release(void) {
     CHECK(et_rgba_live == 0);
 }
 
+/* ---- lazy OS system font fallback for glyphs missing from embedded fonts ---- */
+typedef struct { const char *text; cui_font font; } sysfont_ctx;
+static void build_sysfont(cui_ctx *ui, void *u) {
+    sysfont_ctx *c = u;
+    cui_column(ui, .pad = 10, .gap = 4) {
+        cui_text(ui, c->text, .font = c->font, .size = 16);
+    }
+}
+static int count_text_verts(const cui_draw_data *dd) {
+    int n = 0;
+    for (int i = 0; i < dd->vertex_count; i++)
+        if ((int)dd->vertices[i].mode == CUI_SHADE_TEXT) n++;
+    return n;
+}
+static void test_system_font_fallback(void) {
+    printf("fonts: lazy OS system font fallback for missing glyphs and opt-out\n");
+    const char *lira = "\xe2\x82\xba";                                    /* ₺ U+20BA */
+    const char *cyr = "\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82"; /* Привет */
+    const char *grk = "\xce\x95\xce\xbb\xce\xbb\xce\xac\xce\xb4\xce\xb1"; /* Ελλάδα */
+    const char *turk = "\xc4\xb0stanbul \xc3\x96\xc4\x9frenci \xc5\x9e" "ehir";
+    const char *invis = "\xe2\x80\x8b\xef\xb8\x8f";                       /* ZWSP + VS16 */
+    const char *unassigned = "\xcd\xb8";                                  /* U+0378 */
+
+    /* Opt-out: no_system_fonts leaves missing glyphs blank while embedded glyphs still work. */
+    cui_ctx *no_sys = cui_create(&(cui_ctx_desc){ .renderer = cui_sw_iface(g_sw), .no_system_fonts = true });
+    cui_set_viewport(no_sys, 400, 120, 1);
+    sysfont_ctx sc = { cyr, CUI_FONT_BODY };
+    run(no_sys, build_sysfont, &sc, 1);
+    CHECK(count_text_verts(cui_get_draw_data(no_sys)) == 0);
+    sc.text = lira;
+    run(no_sys, build_sysfont, &sc, 1);
+    CHECK(count_text_verts(cui_get_draw_data(no_sys)) == 0);
+    float turk_w_no_sys = cui_measure_text(no_sys, CUI_FONT_BODY, 16, turk, -1).width;
+    CHECK(turk_w_no_sys > 50);
+    cui_destroy(no_sys);
+
+    /* Default: embedded text has identical width; invisible controls emit no glyphs. */
+    cui_ctx *ui = cui_create(&(cui_ctx_desc){ .renderer = cui_sw_iface(g_sw) });
+    cui_set_viewport(ui, 600, 200, 1);
+    CHECK_NEAR(cui_measure_text(ui, CUI_FONT_BODY, 16, turk, -1).width, turk_w_no_sys, 0.01);
+    sc = (sysfont_ctx){ invis, CUI_FONT_BODY };
+    run(ui, build_sysfont, &sc, 1);
+    CHECK(count_text_verts(cui_get_draw_data(ui)) == 0);
+
+    /* Mono first, then proportional: both resolve missing glyphs from OS fonts when available. */
+    sc = (sysfont_ctx){ cyr, CUI_FONT_MONO };
+    run(ui, build_sysfont, &sc, 2);
+    int mono_cyr_verts = count_text_verts(cui_get_draw_data(ui));
+
+    sc = (sysfont_ctx){ cyr, CUI_FONT_BODY };
+    run(ui, build_sysfont, &sc, 2);
+    int body_cyr_verts = count_text_verts(cui_get_draw_data(ui));
+
+    sc = (sysfont_ctx){ lira, CUI_FONT_BODY };
+    run(ui, build_sysfont, &sc, 2);
+    int body_lira_verts = count_text_verts(cui_get_draw_data(ui));
+
+    sc = (sysfont_ctx){ grk, CUI_FONT_BODY };
+    run(ui, build_sysfont, &sc, 2);
+    int body_grk_verts = count_text_verts(cui_get_draw_data(ui));
+
+#if defined(__APPLE__) || defined(_WIN32)
+    CHECK(mono_cyr_verts > 0);
+    CHECK(body_cyr_verts > 0);
+    CHECK(body_lira_verts > 0);
+    CHECK(body_grk_verts > 0);
+    CHECK(cui_measure_text(ui, CUI_FONT_BODY, 16, lira, -1).width > 0);
+    CHECK(cui_measure_text(ui, CUI_FONT_BODY, 16, "\xe2\x88\x91 \xe2\x88\x9e \xe2\x98\x85", -1).width > 0);
+    /* Script-specific fallbacks (Arabic, Hebrew, Japanese, Korean) render without crashing or blanking. */
+    static const char *const scripts[] = {
+        "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7",             /* Arabic */
+        "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d",                     /* Hebrew */
+        "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",                 /* Japanese */
+        "\xed\x95\x9c\xea\xb5\xad\xec\x96\xb4",                 /* Korean */
+    };
+    for (size_t i = 0; i < sizeof scripts / sizeof *scripts; i++) {
+        sc = (sysfont_ctx){ scripts[i], CUI_FONT_BODY };
+        run(ui, build_sysfont, &sc, 2);
+        CHECK(count_text_verts(cui_get_draw_data(ui)) > 0);
+    }
+#else
+    (void)mono_cyr_verts; (void)body_cyr_verts; (void)body_lira_verts; (void)body_grk_verts;
+#endif
+    /* Unassigned codepoint hits the tried-candidate bitmask and stays cheap across frames. */
+    sc = (sysfont_ctx){ unassigned, CUI_FONT_BODY };
+    run(ui, build_sysfont, &sc, 5);
+    CHECK(count_text_verts(cui_get_draw_data(ui)) == 0);
+    cui_destroy(ui);
+}
+
 int main(void) {
     g_sw = cui_sw_create();
     test_color();
@@ -7751,6 +7841,7 @@ int main(void) {
     test_atlas_shrink();
     test_sw_incremental();
     test_emoji_release();
+    test_system_font_fallback();
     test_planning();
     test_node_editor();
     test_flame();

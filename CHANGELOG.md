@@ -22,6 +22,8 @@ What changed in Better-C-UI, newest first. Component previews and desktop exampl
 
 ### Changed
 
+- **Default embedded fonts and lazy OS fallback**: replaced Geist and Geist Mono with **Inter** for all UI and display text (`CUI_FONT_DISPLAY` now uses Inter Medium) and **JetBrains Mono** (`CUI_FONT_MONO`, subset with full Latin Extended-A / Turkish and common terminal symbols). Missing glyphs now lazily fall back to matching OS system fonts on macOS, Windows and Linux (opt out with `cui_ctx_desc.no_system_fonts`).
+
 - **Tree-sitter is a separate add-on** in `addons/tree_sitter/`: link `cui::tree_sitter` (installed packages request `COMPONENTS tree_sitter`). Editor/code-block options use `.highlighter = cui_tree_sitter_highlighter(document)` in place of `.tree_sitter`. The core exposes a generic `cui_code_highlighter` hook and has no Tree-sitter dependency, including when the add-on is built. Amalgamated and pkg-config distributions provide separate add-on artifacts.
 
 - Removed the local HTML5 video example and its dedicated tests and screenshots.

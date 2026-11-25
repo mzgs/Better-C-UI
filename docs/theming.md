@@ -82,11 +82,11 @@ cui_color hex   = CUI_RGB(0x7747ff);
 |---|---|---|
 | `CUI_FONT_BODY` | Inter Regular | Body text, controls |
 | `CUI_FONT_MEDIUM` | Inter Medium | Labels, buttons, headings under 28 pt |
-| `CUI_FONT_DISPLAY` | Geist Medium | Headings from 28 pt, big numbers |
-| `CUI_FONT_MONO` | Geist Mono | Code |
+| `CUI_FONT_DISPLAY` | Inter Medium | Headings from 28 pt, big numbers |
+| `CUI_FONT_MONO` | JetBrains Mono | Code |
 | `CUI_FONT_ICONS` | Lucide | Icons |
 
-The embedded fonts cover Latin, Latin-1 and Latin Extended-A plus common symbols. Replace a role or add fallbacks for other scripts:
+The embedded fonts cover Latin, Latin-1 and Latin Extended-A plus common symbols. When a glyph is missing from the embedded and app-loaded fonts, CUI lazily loads a matching OS system font on demand (monospace system fonts first for `CUI_FONT_MONO`, script-matched and general system fonts for Cyrillic, Greek, currency symbols such as `₺`, Arabic, Hebrew, CJK, Hangul, Indic, Thai and math/symbols). Set `cui_ctx_desc.no_system_fonts = true` to disable automatic OS fallback, or replace a role / register explicit fallbacks (checked first) for exact visual control:
 
 ```c
 cui_font brand = cui_font_load_file(ui, "fonts/MyBrand-Regular.ttf");

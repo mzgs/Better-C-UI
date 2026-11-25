@@ -10,7 +10,7 @@ CUI's look is deliberate. These are the rules every component follows, and they 
 
 ## Type
 
-- Inter for interface text, Geist for large headings and numbers.
+- Inter for interface text, headings and numbers.
 - Two weights only: regular and medium. Hierarchy comes from size, color and spacing.
 - Sentence case for every label. Numbers that change or align use tabular figures.
 

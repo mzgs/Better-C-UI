@@ -184,8 +184,9 @@ typedef struct cui_ctx_desc {
     cui_allocator allocator;          /* optional, defaults to malloc/free */
     cui_theme_mode theme;
     cui_accent accent;
-    bool no_default_fonts;            /* skip the embedded Inter/Geist/Lucide fonts */
+    bool no_default_fonts;            /* skip the embedded Inter/JetBrains Mono/Lucide fonts */
     cui_direction direction;
+    bool no_system_fonts;             /* skip lazy OS fallback fonts for missing glyphs */
 } cui_ctx_desc;
 
 CUI_API cui_ctx *cui_create(const cui_ctx_desc *desc);
@@ -402,8 +403,8 @@ typedef int cui_font;
 enum {
     CUI_FONT_BODY = 0,     /* Inter Regular  */
     CUI_FONT_MEDIUM = 1,   /* Inter Medium   */
-    CUI_FONT_DISPLAY = 2,  /* Geist Medium, for headings 28pt and up */
-    CUI_FONT_MONO = 3,     /* Geist Mono     */
+    CUI_FONT_DISPLAY = 2,  /* Inter Medium, for headings 28pt and up */
+    CUI_FONT_MONO = 3,     /* JetBrains Mono */
     CUI_FONT_ICONS = 4     /* Lucide icons   */
 };
 
@@ -413,7 +414,8 @@ CUI_API cui_font cui_font_load_memory(cui_ctx *ui, const void *data, size_t size
 CUI_API cui_font cui_font_load_file(cui_ctx *ui, const char *path);
 /* Replace one of the built-in roles (e.g. use your brand font as CUI_FONT_BODY). */
 CUI_API void cui_font_set_role(cui_ctx *ui, cui_font role, cui_font font);
-/* Glyphs missing from `font` are looked up in `fallback` (e.g. CJK, emoji). */
+/* Glyphs missing from `font` are looked up in `fallback` (checked before lazy OS
+ * system font fallback). */
 CUI_API void cui_font_add_fallback(cui_ctx *ui, cui_font font, cui_font fallback);
 
 typedef struct cui_text_metrics { float width, height, ascent, descent, line_height; } cui_text_metrics;

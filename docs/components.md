@@ -84,7 +84,7 @@ Focus and error colors take precedence over field border overrides. Selected car
 Headings, body text, labels, links and inline code, with wrapping that avoids a lone last word.
 
 ```c
-cui_heading(ui, "Settings", 1);          /* 1..4: 36, 28, 22, 17 pt; Geist for 28 and up */
+cui_heading(ui, "Settings", 1);          /* 1..4: 36, 28, 22, 17 pt; CUI_FONT_DISPLAY for 28 and up */
 cui_text(ui, "Body text wraps to the available width.");
 cui_text(ui, "Select and copy this text.", .selectable = true);
 cui_secondary(ui, "Supporting text in the secondary color.");

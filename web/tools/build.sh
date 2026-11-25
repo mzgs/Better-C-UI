@@ -13,13 +13,13 @@ SITE="$HERE/site"
 mkdir -p "$OUT/obj" "$SITE/wasm"
 
 CC=${CC:-clang}
-JOBS=${JOBS:-$(nproc)}
+JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}
 CFLAGS=(--target=wasm32 -O2 -std=c99 -g0
         -mbulk-memory -mnontrapping-fptoint -msign-ext -msimd128
         -fno-stack-protector -fno-exceptions -ffunction-sections -fdata-sections
         -isystem "$HERE/shim/include" -I "$ROOT/include" -I "$ROOT/src" -I "$ROOT/tests" -I "$ROOT/examples"
         -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-c11-extensions)
-LDFLAGS=(--no-entry --gc-sections --strip-all -z stack-size=4194304 --initial-memory=16777216 --max-memory=4294967296)
+LDFLAGS=(--no-entry --gc-sections --strip-all -z stack-size=4194304 --initial-memory=33554432 --max-memory=4294967296)
 
 compile() {   # src obj [extra flags...]
     local src=$1 obj=$2; shift 2
@@ -52,7 +52,9 @@ BASE=("$OUT/obj/web_host.o" "$OUT/obj/web_webview.o" "$OUT/libcui.a" "$OUT/obj/l
 link() {   # name objs...
     local name=$1; shift
     wasm-ld "${LDFLAGS[@]}" "$@" "${BASE[@]}" -o "$SITE/wasm/$name.wasm"
-    printf '  %-10s %6d KB\n' "$name" $(( $(stat -c %s "$SITE/wasm/$name.wasm") / 1024 ))
+    local bytes
+    bytes=$(stat -c %s "$SITE/wasm/$name.wasm" 2>/dev/null || stat -f %z "$SITE/wasm/$name.wasm")
+    printf '  %-10s %6d KB\n' "$name" $(( bytes / 1024 ))
 }
 
 # your own app: built like the examples, served from the same page

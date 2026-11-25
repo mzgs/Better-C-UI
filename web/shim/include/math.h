@@ -110,6 +110,8 @@ double ldexp(double x, int e);
 float ldexpf(float x, int e);
 double modf(double x, double *ip);
 float modff(float x, float *ip);
+double nextafter(double x, double y);
+float nextafterf(float x, float y);
 static inline double scalbn(double x, int e) { return ldexp(x, e); }
 static inline float scalbnf(float x, int e) { return ldexpf(x, e); }
 

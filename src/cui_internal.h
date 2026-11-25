@@ -560,11 +560,14 @@ struct cui_ctx {
 #ifdef CUI_TEXT_SHAPING
     struct cui_shaped_paragraph *shape_cache;
     int shape_cache_count;
+    bool shape_cache_dirty;         /* deferred clear when lazy fallback loads mid-shaping */
     const char *text_paragraph;
     int text_paragraph_len;
     cui_direction text_direction;
 #endif
     bool text_unshaped;             /* editing keeps logical glyph positions */
+    bool no_system_fonts;           /* opt out of lazy OS fallback fonts */
+    uint64_t sysfont_tried;         /* bitmask of OS fallback candidates already probed */
     cui_font_data *fonts; int font_count, font_cap;
     cui_font roles[5];
     cui_glyph *glyphs; int glyph_count, glyph_cap;

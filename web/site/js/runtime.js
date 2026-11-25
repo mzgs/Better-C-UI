@@ -91,7 +91,9 @@ export async function loadModule(source, hooks = {}) {
     js_draw_emoji(p, n, px, out) {
       // the browser's color emoji, drawn on a canvas and copied back with straight alpha
       if (!emojiCanvas) {
-        emojiCanvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(px, px) : document.createElement('canvas');
+        if (typeof OffscreenCanvas !== 'undefined') emojiCanvas = new OffscreenCanvas(px, px);
+        else if (typeof document !== 'undefined') emojiCanvas = document.createElement('canvas');
+        else return 0;
         emojiCtx = emojiCanvas.getContext('2d', { willReadFrequently: true });
       }
       if (!emojiCtx) return 0;

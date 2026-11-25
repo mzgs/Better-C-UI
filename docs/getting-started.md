@@ -96,7 +96,7 @@ The window layer for your system is picked by the preprocessor. Before the imple
 |---|---|---|
 | `CUI_PLATFORM` | `auto` | `win32`, `cocoa`, `x11`, `sdl2` or `glfw` |
 | `CUI_WITH_APP` | `ON` | Build the window layer. Turn off to use only the core in your engine |
-| `CUI_DEFAULT_FONTS` | `ON` | Embed Inter, Geist and Lucide (about 180 KB) |
+| `CUI_DEFAULT_FONTS` | `ON` | Embed Inter, JetBrains Mono and Lucide (about 170 KB) |
 | `CUI_STB_IMAGE` | `ON` | PNG and JPEG loading for `cui_image_load` |
 | `CUI_BUILD_SHARED` | `OFF` | Build a shared library |
 | `CUI_TREE_SITTER` | `OFF` | Build the separate `cui::tree_sitter` add-on for editor/code-block highlighting ([setup](integration.md#optional-tree-sitter-highlighting)) |

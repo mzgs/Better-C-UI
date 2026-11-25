@@ -323,6 +323,22 @@ double ldexp(double x, int e) {
 float ldexpf(float x, int e) { return (float)ldexp(x, e); }
 double modf(double x, double *ip) { double t = trunc(x); *ip = t; return isinf(x) ? copysign(0.0, x) : x - t; }
 float modff(float x, float *ip) { float t = truncf(x); *ip = t; return x - t; }
+double nextafter(double x, double y) {
+    if (isnan(x) || isnan(y)) return x + y;
+    if (x == y) return y;
+    union { double d; uint64_t u; } ux = { x };
+    if (x == 0.0) { ux.u = y < 0.0 ? 0x8000000000000001ull : 1ull; return ux.d; }
+    if ((x > 0.0) == (y > x)) ux.u++; else ux.u--;
+    return ux.d;
+}
+float nextafterf(float x, float y) {
+    if (isnan(x) || isnan(y)) return x + y;
+    if (x == y) return y;
+    union { float f; uint32_t u; } ux = { x };
+    if (x == 0.0f) { ux.u = y < 0.0f ? 0x80000001u : 1u; return ux.f; }
+    if ((x > 0.0f) == (y > x)) ux.u++; else ux.u--;
+    return ux.f;
+}
 
 void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
     /* insertion sort for small inputs, otherwise a simple heap sort: O(n log n), in place, no recursion */
