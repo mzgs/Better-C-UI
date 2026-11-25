@@ -22,6 +22,7 @@
 @property (nonatomic, assign) BOOL fullscreenTransition;
 @property (nonatomic, assign) BOOL fullscreenTarget;
 @property (nonatomic, assign) int lastSystemDark;
+@property (nonatomic, assign) cui_rect imeRect;
 @end
 
 static void *cui__mac_libgl;
@@ -76,6 +77,7 @@ static cui_key cui__mac_key(NSEvent *e) {
     case 0x77: return CUI_KEY_END;
     case 0x74: return CUI_KEY_PAGE_UP;
     case 0x79: return CUI_KEY_PAGE_DOWN;
+    case 0x72: return CUI_KEY_INSERT;
     case 0x7A: return CUI_KEY_F1; case 0x78: return CUI_KEY_F2; case 0x63: return CUI_KEY_F3;
     case 0x76: return CUI_KEY_F4; case 0x60: return CUI_KEY_F5; case 0x61: return CUI_KEY_F6;
     case 0x62: return CUI_KEY_F7; case 0x64: return CUI_KEY_F8; case 0x65: return CUI_KEY_F9;
@@ -93,6 +95,12 @@ static cui_key cui__mac_key(NSEvent *e) {
     case ',': return CUI_KEY_COMMA;
     case '.': return CUI_KEY_PERIOD;
     case '/': return CUI_KEY_SLASH;
+    case '[': return CUI_KEY_LEFT_BRACKET;
+    case ']': return CUI_KEY_RIGHT_BRACKET;
+    case '\\': return CUI_KEY_BACKSLASH;
+    case ';': return CUI_KEY_SEMICOLON;
+    case '\'': return CUI_KEY_APOSTROPHE;
+    case '`': return CUI_KEY_GRAVE;
     default: return CUI_KEY_NONE;
     }
 }
@@ -228,6 +236,14 @@ static void cui__mac_apply_cursor(cui_cursor c);
 - (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)a {
     (void)r; (void)a;
     NSRect local = NSMakeRect(0, 0, 1, 1);
+    if (self.app && self.app->plat) {
+        cui_rect ir = ((__bridge CUIPlat *)self.app->plat).imeRect;
+        if (ir.w > 0 || ir.h > 0) {
+            float backing = 1.0f, s = cui__mac_scale(self.window, &backing);
+            float k = backing > 0 ? s / backing : 1.0f;
+            local = NSMakeRect(ir.x * k, ir.y * k, ir.w > 0 ? ir.w * k : 1.0, ir.h > 0 ? ir.h * k : 1.0);
+        }
+    }
     return [self.window convertRectToScreen:[self convertRect:local toView:nil]];
 }
 - (NSUInteger)characterIndexForPoint:(NSPoint)p { (void)p; return NSNotFound; }
@@ -317,6 +333,11 @@ static void cui__mac_set_cursor(void *user, cui_cursor c) {
     cui__mac_apply_cursor(c);
 }
 
+static void cui__mac_set_ime_rect(void *user, cui_rect caret) {
+    cui_app *app = user;
+    if (app && app->plat) cui__p(app).imeRect = caret;
+}
+
 static void cui__mac_set_clip(void *user, const char *utf8) {
     (void)user;
     @autoreleasepool {
@@ -398,6 +419,7 @@ bool cui__plat_init(cui_app *app) {
         pi.set_clipboard = cui__mac_set_clip;
         pi.get_clipboard = cui__mac_get_clip;
         pi.set_cursor = cui__mac_set_cursor;
+        pi.set_text_input_rect = cui__mac_set_ime_rect;
         cui_set_platform(app->ui, &pi);
     }
     return true;

@@ -111,6 +111,37 @@ CUI_RENDERER=software ./build-video/tests/cui_mpv_smoke video-check.mkv /tmp/vid
 CUI_RENDERER=software ./build-video/tests/cui_mpv_smoke tests/fixtures/video-tracks.mkv /tmp/subtitle-sw.png captions.srt
 ```
 
+## Optional libvterm terminal
+
+Enable `CUI_VTERM=ON`, include `<cui/cui_vterm.h>` and link `cui::vterm`. This separate static add-on links an app-supplied **libvterm** (`0.3+`); CUI never links libvterm into the core. CMake discovers `VTERM_INCLUDE_DIR` and `VTERM_LIBRARY` via pkg-config or standard search paths, or reuses an already-defined `VTerm::VTerm` target (such as from `FetchContent`). Installed consumers use `find_package(cui REQUIRED COMPONENTS vterm)` or pkg-config `cui-vterm`.
+
+```sh
+# macOS: brew install libvterm
+# Debian/Ubuntu: sudo apt install libvterm-dev
+cmake -S . -B build-vterm -DCMAKE_BUILD_TYPE=Debug -DCUI_VTERM=ON
+cmake --build build-vterm --parallel
+./build-vterm/examples/terminal
+```
+
+`cui_vterm_create()` spawns a real PTY (`forkpty` on macOS/Linux/BSD, ConPTY on Windows) with a background reader thread that wakes the UI via `cui_app_wakeup()`, or runs headlessly with `.no_pty = true` for custom streams (SSH, serial, tests). Customize colors, 16-color palettes, background image/opacity, cursor style/blink rate, visual bell, font/size/line-height/cell width, scrollbar width, Option-as-Alt, OSC 52 clipboard access, OSC 8 clickable hyperlinks (`on_link` / `hovered_link` / `clicked_link`), custom `on_key` intercept hooks, custom `word_delimiters`, and scrollback depth via `cui_vterm_theme` and `cui_vterm(...)`:
+
+```c
+#include <cui/cui_app.h>
+#include <cui/cui_vterm.h>
+
+cui_vterm_desc td = { .app = app, .scrollback_lines = 5000 };
+cui_vterm_session *term = cui_vterm_create(&td);
+cui_vterm_theme theme = cui_vterm_theme_preset(CUI_VTERM_THEME_TOKYO_NIGHT);
+
+while (cui_app_frame(app)) {
+    cui_ctx *ui = cui_app_ui(app);
+    cui_vterm(ui, "shell", term, .theme = &theme, .font_size = 13, .cursor_blink = true);
+}
+cui_vterm_destroy(term);       /* before cui_app_destroy(app) */
+```
+
+Call all session APIs on the UI thread. Keep any session rendered in a frame alive until `cui_end_frame()` completes, and destroy sessions before `cui_app_destroy(app)` so the PTY reader thread cannot wake a destroyed app.
+
 ## The core loop
 
 ```c

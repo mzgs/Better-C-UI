@@ -296,6 +296,13 @@ void cui_request_redraw(cui_ctx *ui) { ui->animating = true; }
 bool cui_needs_redraw(cui_ctx *ui) { return ui->animating || ui->settle_frames > 0; }
 float cui_next_wakeup(cui_ctx *ui) { return ui->wakeup; }
 cui_cursor cui_get_cursor(cui_ctx *ui) { return ui->cursor; }
+void cui_set_cursor(cui_ctx *ui, cui_cursor c) { if (ui) ui->cursor = c; }
+const char *cui_clipboard_get(cui_ctx *ui) {
+    return (ui && ui->platform.get_clipboard) ? ui->platform.get_clipboard(ui->platform.user) : NULL;
+}
+void cui_clipboard_set(cui_ctx *ui, const char *utf8) {
+    if (ui && ui->platform.set_clipboard) ui->platform.set_clipboard(ui->platform.user, utf8 ? utf8 : "");
+}
 
 static void cui__wake_in(cui_ctx *ui, float seconds) {
     if (seconds < 0) seconds = 0;
@@ -558,6 +565,7 @@ const char *cui_dropped_file(cui_ctx *ui, int index) {
     if (index < 0 || index >= ui->drop_count) return NULL;
     return ui->drop_buf + ui->drop_off[index];
 }
+void cui_dropped_files_claim(cui_ctx *ui) { if (ui) ui->drop_claimed = true; }
 bool cui_file_drag_active(cui_ctx *ui) { return ui->drag_hover; }
 
 void cui_input_text(cui_ctx *ui, const char *utf8) {
@@ -587,8 +595,20 @@ void cui_input_focus(cui_ctx *ui, bool focused) {
 }
 
 bool cui_key_pressed(cui_ctx *ui, cui_key k) { return k > 0 && k < CUI_KEY_COUNT && ui->kpressed[k] > 0; }
+int cui_key_press_count(cui_ctx *ui, cui_key k) { return (ui && k > 0 && k < CUI_KEY_COUNT) ? (int)ui->kpressed[k] : 0; }
+void cui_key_consume(cui_ctx *ui, cui_key k) { if (ui && k > 0 && k < CUI_KEY_COUNT) ui->kpressed[k] = 0; }
 bool cui_key_down(cui_ctx *ui, cui_key k) { return k > 0 && k < CUI_KEY_COUNT && ui->kdown[k]; }
 int cui_key_mods(cui_ctx *ui) { return ui->mods; }
+const char *cui_input_text_get(cui_ctx *ui, int *len) {
+    if (!ui) { if (len) *len = 0; return ""; }
+    if (len) *len = ui->text_in_len;
+    return ui->text_in;
+}
+void cui_input_text_consume(cui_ctx *ui) {
+    if (!ui) return;
+    ui->text_in_len = 0;
+    ui->text_in[0] = 0;
+}
 bool cui_shortcut(cui_ctx *ui, int mods, cui_key key) {
     int relevant = CUI_MOD_SHIFT | CUI_MOD_CTRL | CUI_MOD_ALT | CUI_MOD_SUPER;
     return cui_key_pressed(ui, key) && (ui->mods & relevant) == mods;
@@ -596,8 +616,28 @@ bool cui_shortcut(cui_ctx *ui, int mods, cui_key key) {
 cui_vec2 cui_mouse_pos(cui_ctx *ui) { cui_vec2 v = { ui->mx, ui->my }; return v; }
 bool cui_mouse_down(cui_ctx *ui, cui_mouse_button b) { return (int)b >= 0 && (int)b < 3 && ui->mdown[b]; }
 bool cui_mouse_clicked(cui_ctx *ui, cui_mouse_button b) { return (int)b >= 0 && (int)b < 3 && ui->mpressed[b]; }
-bool cui_wants_keyboard(cui_ctx *ui) { return ui->edit != NULL || ui->edit_prev; }
+bool cui_mouse_released(cui_ctx *ui, cui_mouse_button b) { return ui && (int)b >= 0 && (int)b < 3 && ui->mreleased[b]; }
+int cui_mouse_clicks(cui_ctx *ui) { return ui ? ui->click_count : 0; }
+cui_vec2 cui_scroll_delta(cui_ctx *ui) { cui_vec2 v = { ui ? ui->scroll_dx : 0, ui ? ui->scroll_dy : 0 }; return v; }
+void cui_scroll_consume(cui_ctx *ui) { if (ui) { ui->scroll_dx = 0; ui->scroll_dy = 0; } }
+bool cui_window_focused(cui_ctx *ui) { return ui ? ui->window_focused : false; }
+bool cui_wants_keyboard(cui_ctx *ui) { return ui->edit != NULL || ui->edit_prev || ui->text_focus; }
 bool cui_wants_mouse(cui_ctx *ui) { return ui->hot != 0 || ui->active != 0; }
+bool cui_is_focused(cui_ctx *ui, cui_id id) { return ui && id != 0 && ui->focus == id; }
+void cui_set_focus(cui_ctx *ui, cui_id id) {
+    if (!ui) return;
+    ui->focus = id;
+    ui->focus_visible = false;
+    cui__poke(ui);
+}
+void cui_claim_text_input(cui_ctx *ui, cui_id id, bool capture_tab, cui_rect caret) {
+    if (!ui) return;
+    ui->text_focus = true;
+    if (capture_tab && id && ui->focus == id) ui->tab_owner = id;
+    if ((caret.w > 0 || caret.h > 0) && ui->platform.set_text_input_rect) {
+        ui->platform.set_text_input_rect(ui->platform.user, caret);
+    }
+}
 
 void cui__set_cursor(cui_ctx *ui, cui_cursor c) { ui->cursor = c; }
 
@@ -882,6 +922,7 @@ void cui_begin_frame(cui_ctx *ui, float dt) {
     ui->last_node = -1;
     ui->last_id = 0;
     ui->edit = NULL;
+    ui->text_focus = false;
 
     int root = cui__node_new(ui, cui__hash_str("#root", 0));
     cui_node *r = cui__node(ui, root);
@@ -903,7 +944,7 @@ void cui_end_frame(cui_ctx *ui) {
     cui__layout(ui);
     cui__paint(ui);
 
-    ui->edit_prev = ui->edit != NULL;
+    ui->edit_prev = ui->edit != NULL || ui->text_focus;
     /* caret blink, tooltips and toasts ask for wakeups through ui->wakeup */
     if (ui->edit) cui__wake_in(ui, 0.53f - (float)fmod(ui->time - ui->caret_time, 0.53));
 

@@ -1,0 +1,672 @@
+/* Unit and integration tests for core terminal input APIs and the optional
+ * cui::vterm (libvterm) terminal add-on. Runs headlessly with the software
+ * renderer and exercises both no_pty VT emulation and POSIX PTY execution. */
+#include <cui/cui.h>
+#include <cui/cui_render.h>
+#include <cui/cui_vterm.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef _WIN32
+#  include <unistd.h>
+#endif
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+    if (cond) { g_pass++; } \
+    else { g_fail++; fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); } \
+} while (0)
+
+typedef struct test_sink {
+    char out[4096];
+    size_t out_len;
+    char title[256];
+    char clip[256];
+    char link[256];
+    int bells;
+    int exits;
+    int last_exit;
+    int links;
+    int intercepted_keys;
+} test_sink;
+
+static void sink_input(void *user, const char *data, size_t len) {
+    test_sink *s = (test_sink *)user;
+    if (s->out_len + len < sizeof(s->out)) {
+        memcpy(s->out + s->out_len, data, len);
+        s->out_len += len;
+        s->out[s->out_len] = '\0';
+    }
+}
+static void sink_bell(void *user) { ((test_sink *)user)->bells++; }
+static void sink_title(void *user, const char *title) {
+    test_sink *s = (test_sink *)user;
+    snprintf(s->title, sizeof s->title, "%s", title ? title : "");
+}
+static void sink_exit(void *user, int code) {
+    test_sink *s = (test_sink *)user;
+    s->exits++;
+    s->last_exit = code;
+}
+static void sink_clip(void *user, const char *utf8) {
+    test_sink *s = (test_sink *)user;
+    snprintf(s->clip, sizeof s->clip, "%s", utf8 ? utf8 : "");
+}
+static void sink_link(void *user, const char *url) {
+    test_sink *s = (test_sink *)user;
+    s->links++;
+    snprintf(s->link, sizeof s->link, "%s", url ? url : "");
+}
+static bool intercept_ctrl_k(void *user, cui_key key, int mods) {
+    test_sink *s = (test_sink *)user;
+    if (key == CUI_KEY_K && (mods & CUI_MOD_CTRL)) {
+        s->intercepted_keys++;
+        return true;
+    }
+    return false;
+}
+
+typedef struct mock_plat {
+    char clip[512];
+    cui_rect ime;
+    cui_cursor cursor;
+} mock_plat;
+
+static void mock_set_clip(void *u, const char *s) {
+    mock_plat *p = (mock_plat *)u;
+    snprintf(p->clip, sizeof p->clip, "%s", s ? s : "");
+}
+static const char *mock_get_clip(void *u) { return ((mock_plat *)u)->clip; }
+static void mock_set_cursor(void *u, cui_cursor c) { ((mock_plat *)u)->cursor = c; }
+static void mock_set_ime(void *u, cui_rect r) { ((mock_plat *)u)->ime = r; }
+
+static cui_ctx *make_ctx(cui_sw_renderer **sw_out, mock_plat *mp) {
+    cui_sw_renderer *sw = cui_sw_create();
+    cui_ctx_desc d;
+    memset(&d, 0, sizeof d);
+    d.renderer = cui_sw_iface(sw);
+    cui_ctx *ui = cui_create(&d);
+    cui_set_viewport(ui, 800, 500, 1.0f);
+    cui_input_focus(ui, true);
+    if (mp) {
+        memset(mp, 0, sizeof *mp);
+        cui_platform_iface pi;
+        memset(&pi, 0, sizeof pi);
+        pi.user = mp;
+        pi.set_clipboard = mock_set_clip;
+        pi.get_clipboard = mock_get_clip;
+        pi.set_cursor = mock_set_cursor;
+        pi.set_text_input_rect = mock_set_ime;
+        cui_set_platform(ui, &pi);
+    }
+    *sw_out = sw;
+    return ui;
+}
+
+static void test_core_input_apis(void) {
+    cui_sw_renderer *sw = NULL;
+    mock_plat mp;
+    cui_ctx *ui = make_ctx(&sw, &mp);
+
+    /* New terminal keys & names */
+    CHECK(strcmp(cui_key_name(CUI_KEY_INSERT), "Insert") == 0, "key name Insert");
+    CHECK(strcmp(cui_key_name(CUI_KEY_LEFT_BRACKET), "[") == 0, "key name [");
+    CHECK(strcmp(cui_key_name(CUI_KEY_RIGHT_BRACKET), "]") == 0, "key name ]");
+    CHECK(strcmp(cui_key_name(CUI_KEY_BACKSLASH), "\\") == 0, "key name \\");
+    CHECK(strcmp(cui_key_name(CUI_KEY_SEMICOLON), ";") == 0, "key name ;");
+    CHECK(strcmp(cui_key_name(CUI_KEY_APOSTROPHE), "'") == 0, "key name '");
+    CHECK(strcmp(cui_key_name(CUI_KEY_GRAVE), "`") == 0, "key name `");
+
+    /* Clipboard, cursor, window focus */
+    CHECK(cui_window_focused(ui), "window focused query");
+    cui_clipboard_set(ui, "hello clip");
+    CHECK(strcmp(cui_clipboard_get(ui), "hello clip") == 0, "clipboard roundtrip");
+
+    /* Repeat count, consume, text input, scroll delta */
+    cui_input_key(ui, CUI_KEY_LEFT_BRACKET, true, CUI_MOD_CTRL);
+    cui_input_key(ui, CUI_KEY_LEFT_BRACKET, true, CUI_MOD_CTRL);
+    cui_input_text(ui, "abc");
+    cui_input_scroll(ui, 1.0f, -2.0f);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+
+    CHECK(cui_key_press_count(ui, CUI_KEY_LEFT_BRACKET) == 2, "key press count 2");
+    cui_key_consume(ui, CUI_KEY_LEFT_BRACKET);
+    CHECK(cui_key_press_count(ui, CUI_KEY_LEFT_BRACKET) == 0, "key consumed");
+
+    int tlen = 0;
+    const char *txt = cui_input_text_get(ui, &tlen);
+    CHECK(tlen == 3 && strcmp(txt, "abc") == 0, "input text get");
+    cui_input_text_consume(ui);
+    CHECK(cui_input_text_get(ui, &tlen)[0] == '\0' && tlen == 0, "input text consumed");
+
+    cui_vec2 sd = cui_scroll_delta(ui);
+    CHECK(sd.x == 1.0f && sd.y == -2.0f, "scroll delta get");
+    cui_scroll_consume(ui);
+    sd = cui_scroll_delta(ui);
+    CHECK(sd.x == 0.0f && sd.y == 0.0f, "scroll consumed");
+
+    cui_set_cursor(ui, CUI_CURSOR_TEXT);
+    CHECK(cui_get_cursor(ui) == CUI_CURSOR_TEXT, "set cursor");
+
+    cui_end_frame(ui);
+    CHECK(mp.cursor == CUI_CURSOR_TEXT, "platform received cursor");
+
+    cui_destroy(ui);
+    cui_sw_destroy(sw);
+}
+
+static void test_vterm_vt_scrollback_search_selection(void) {
+    test_sink sink;
+    memset(&sink, 0, sizeof sink);
+
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.cols = 40;
+    d.rows = 6;
+    d.scrollback_lines = 50;
+    d.no_pty = true;
+    d.user = &sink;
+    d.on_input = sink_input;
+    d.on_bell = sink_bell;
+    d.on_title = sink_title;
+    d.on_clipboard = sink_clip;
+
+    cui_vterm_session *t = cui_vterm_create(&d);
+    CHECK(t != NULL, "create no_pty session");
+    CHECK(cui_vterm_cols(t) == 40 && cui_vterm_rows(t) == 6, "initial cols/rows");
+
+    /* Feed OSC title, BEL, OSC 52, SGR colors, and 12 lines so 6 push into scrollback */
+    const char *osc = "\x1b]0;Build Log\x07\x07\x1b]52;c;SGVsbG8gT1NDNTI=\x07";
+    cui_vterm_feed(t, osc, strlen(osc));
+    CHECK(strcmp(cui_vterm_title(t), "Build Log") == 0, "OSC title parsed");
+    CHECK(strcmp(sink.title, "Build Log") == 0, "on_title callback fired");
+    CHECK(sink.bells == 1 && cui_vterm_take_bell(t) && !cui_vterm_take_bell(t), "BEL callback and take_bell");
+    CHECK(strcmp(sink.clip, "Hello OSC52") == 0, "OSC 52 clipboard decoded");
+
+    for (int i = 1; i <= 12; i++) {
+        char line[64];
+        snprintf(line, sizeof line, "\x1b[38;2;100;200;255mLine %02d alpha\x1b[0m%s", i, i < 12 ? "\r\n" : "");
+        cui_vterm_feed(t, line, strlen(line));
+    }
+
+    int crow = -1, ccol = -1;
+    bool cvis = false;
+    cui_vterm_cursor_pos(t, &crow, &ccol, &cvis);
+    CHECK(crow == 5 && ccol == 13 && cvis, "cursor tracks after text output");
+    CHECK(cui_vterm_scrollback_count(t) >= 6, "lines pushed to scrollback");
+
+    char *row0 = cui_vterm_get_line_text(t, 0);
+    CHECK(row0 && strstr(row0, "Line 07 alpha") != NULL, "screen row 0 content");
+    free(row0);
+
+    /* Scrollback navigation */
+    cui_vterm_scroll_lines(t, 4);
+    CHECK(cui_vterm_scroll_offset(t) == 4, "scroll up 4 lines");
+    cui_vterm_scroll_to_top(t);
+    CHECK(cui_vterm_scroll_offset(t) == cui_vterm_scrollback_count(t), "scroll to top");
+    cui_vterm_scroll_to_bottom(t);
+    CHECK(cui_vterm_scroll_offset(t) == 0, "scroll to bottom");
+
+    /* Live search across scrollback + screen */
+    int n = cui_vterm_search(t, "ALPHA", false);
+    CHECK(n == 12, "case-insensitive search finds all 12 lines across scrollback + screen");
+    CHECK(cui_vterm_search_current(t) == 11, "search starts at latest match");
+    CHECK(cui_vterm_search_prev(t) && cui_vterm_search_current(t) == 10, "search prev");
+    CHECK(cui_vterm_search_next(t) && cui_vterm_search_current(t) == 11, "search next");
+    CHECK(cui_vterm_search(t, "ALPHA", true) == 0, "case-sensitive search mismatch");
+    cui_vterm_search_clear(t);
+    CHECK(cui_vterm_search_count(t) == 0 && cui_vterm_search_current(t) == -1, "search clear");
+
+    /* Select all & copy */
+    cui_vterm_select_all(t);
+    CHECK(cui_vterm_has_selection(t), "has selection after select_all");
+    char *copied = cui_vterm_copy_selection(t);
+    CHECK(copied && strstr(copied, "Line 01 alpha") && strstr(copied, "Line 12 alpha"), "copy_selection spans scrollback and screen");
+    free(copied);
+    cui_vterm_clear_selection(t);
+    CHECK(!cui_vterm_has_selection(t), "clear selection");
+
+    /* Resize reflow (make taller pulls scrollback back) */
+    int sb_before = cui_vterm_scrollback_count(t);
+    cui_vterm_resize(t, 40, 10);
+    CHECK(cui_vterm_rows(t) == 10 && cui_vterm_scrollback_count(t) < sb_before, "resize taller pops scrollback");
+
+    /* Alt-screen isolation */
+    const char *enter_alt = "\x1b[?1049h\x1b[HALT_CONTENT";
+    cui_vterm_feed(t, enter_alt, strlen(enter_alt));
+    CHECK(cui_vterm_is_alt_screen(t), "alt screen entered");
+    char *alt_row = cui_vterm_get_line_text(t, 0);
+    CHECK(alt_row && strstr(alt_row, "ALT_CONTENT") != NULL, "alt screen content");
+    free(alt_row);
+    const char *leave_alt = "\x1b[?1049l";
+    cui_vterm_feed(t, leave_alt, strlen(leave_alt));
+    CHECK(!cui_vterm_is_alt_screen(t), "alt screen exited");
+
+    /* Bracketed paste encoding */
+    const char *enable_bp = "\x1b[?2004h";
+    cui_vterm_feed(t, enable_bp, strlen(enable_bp));
+    sink.out_len = 0;
+    cui_vterm_paste(t, "a\r\nb\nc");
+    CHECK(strstr(sink.out, "\x1b[200~a\rb\rc\x1b[201~") != NULL, "bracketed paste normalizes newlines");
+
+    cui_vterm_destroy(t);
+}
+
+static void test_vterm_widget_input_focus_render(void) {
+    cui_sw_renderer *sw = NULL;
+    mock_plat mp;
+    cui_ctx *ui = make_ctx(&sw, &mp);
+    uint8_t *fb = (uint8_t *)calloc(800 * 500 * 4, 1);
+
+    test_sink sink;
+    memset(&sink, 0, sizeof sink);
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.cols = 60;
+    d.rows = 18;
+    d.no_pty = true;
+    d.user = &sink;
+    d.on_input = sink_input;
+
+    cui_vterm_session *t = cui_vterm_create(&d);
+    const char *sample =
+        "\x1b[1;31mRed\x1b[0m \x1b[4:3mCurly\x1b[0m \x1b[9mStrike\x1b[0m ┌─┐██\r\n"
+        "\x1b[?1004h\x1b[?1000hready> ";
+    cui_vterm_feed(t, sample, strlen(sample));
+
+    /* Frame 1: initial layout + focus via cui_set_focus */
+    cui_vterm_theme dracula = cui_vterm_theme_preset(CUI_VTERM_THEME_DRACULA);
+    dracula.minimum_contrast = 0.25f;
+    cui_id tid = cui_make_id(ui, "vt");
+    cui_set_focus(ui, tid);
+
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm_result r = cui_vterm(ui, "vt", t, .theme = &dracula, .cursor_blink = true, .option_as_alt = true);
+    CHECK(r.focused, "terminal focused");
+    CHECK(cui_wants_keyboard(ui), "cui_wants_keyboard true while terminal focused");
+    cui_end_frame(ui);
+    cui_sw_render(sw, cui_get_draw_data(ui), fb, 800, 500, 800 * 4, CUI_SW_RGBA);
+    CHECK(mp.ime.w > 0 && mp.ime.h > 0, "IME caret rect reported");
+    CHECK(strstr(sink.out, "\x1b[I") != NULL, "DECSET 1004 focus-in emitted");
+
+    /* Frame 2: Tab stays inside terminal (doesn't move focus), Ctrl+C / Ctrl+[ / text encode */
+    sink.out_len = 0;
+    cui_input_key(ui, CUI_KEY_TAB, true, 0);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt", t, .theme = &dracula);
+    CHECK(r.focused, "Tab kept inside focused terminal");
+    CHECK(sink.out_len == 1 && sink.out[0] == '\t', "Tab byte written");
+    cui_end_frame(ui);
+
+    /* Frame 3: Ctrl+C -> 0x03, Ctrl+[ -> 0x1B, Ctrl+\ -> 0x1C */
+    sink.out_len = 0;
+    cui_input_key(ui, CUI_KEY_C, true, CUI_MOD_CTRL);
+    cui_input_key(ui, CUI_KEY_LEFT_BRACKET, true, CUI_MOD_CTRL);
+    cui_input_key(ui, CUI_KEY_BACKSLASH, true, CUI_MOD_CTRL);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt", t, .theme = &dracula);
+    CHECK(sink.out_len == 3 && sink.out[0] == 0x03 && sink.out[1] == 0x1B && sink.out[2] == 0x1C,
+          "Ctrl+C, Ctrl+[, Ctrl+\\ encoded");
+    cui_end_frame(ui);
+
+    /* Frame 4: Mouse tracking click + wheel forwarded to libvterm */
+    sink.out_len = 0;
+    cui_input_mouse_move(ui, 50.0f, 30.0f);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt", t, .theme = &dracula);
+    cui_end_frame(ui);
+    CHECK(sink.out_len > 0 && sink.out[0] == 0x1B, "mouse click encoded in DECSET 1000 mode");
+
+    /* Test all preset themes render cleanly without crash */
+    for (int p = CUI_VTERM_THEME_ADAPTIVE; p <= CUI_VTERM_THEME_NORD; p++) {
+        cui_vterm_theme pt = cui_vterm_theme_preset((cui_vterm_preset)p);
+        cui_begin_frame(ui, 1.0f / 60.0f);
+        cui_vterm(ui, "vt", t, .theme = p == 0 ? NULL : &pt);
+        cui_end_frame(ui);
+        cui_sw_render(sw, cui_get_draw_data(ui), fb, 800, 500, 800 * 4, CUI_SW_RGBA);
+    }
+    CHECK(fb[100 * 800 * 4 + 100 * 4 + 3] == 255, "all 10 theme presets rendered cleanly");
+
+    free(fb);
+    cui_vterm_destroy(t);
+    cui_destroy(ui);
+    cui_sw_destroy(sw);
+}
+
+static void test_vterm_customization_links_dialog_drops(void) {
+    cui_sw_renderer *sw = NULL;
+    mock_plat mp;
+    cui_ctx *ui = make_ctx(&sw, &mp);
+    uint8_t *fb = (uint8_t *)calloc(800 * 500 * 4, 1);
+
+    test_sink sink;
+    memset(&sink, 0, sizeof sink);
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.cols = 60;
+    d.rows = 12;
+    d.no_pty = true;
+    d.user = &sink;
+    d.on_input = sink_input;
+    d.on_link = sink_link;
+
+    cui_vterm_session *t = cui_vterm_create(&d);
+    const char *content =
+        "\x1b]8;;https://better-c-ui.dev\x07" "Docs\x1b]8;;\x07 foo/bar\r\n"
+        "\x07";
+    cui_vterm_feed(t, content, strlen(content));
+
+    /* Layout frame + visual bell + custom options */
+    cui_id tid = cui_make_id(ui, "vt2");
+    cui_set_focus(ui, tid);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt2", t,
+              .visual_bell = true,
+              .cursor_blink = true,
+              .cursor_blink_interval = 0.25f,
+              .cell_width_scale = 1.05f,
+              .scrollbar_width = 6.0f,
+              .bg_opacity = 0.9f,
+              .word_delimiters = "/",
+              .on_key = intercept_ctrl_k,
+              .user = &sink);
+    cui_end_frame(ui);
+    cui_sw_render(sw, cui_get_draw_data(ui), fb, 800, 500, 800 * 4, CUI_SW_RGBA);
+
+    /* Custom on_key intercept consumes Ctrl+K without writing to PTY */
+    sink.out_len = 0;
+    cui_input_key(ui, CUI_KEY_K, true, CUI_MOD_CTRL);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt2", t, .on_key = intercept_ctrl_k, .user = &sink);
+    cui_end_frame(ui);
+    CHECK(sink.intercepted_keys == 1 && sink.out_len == 0, "on_key intercepted Ctrl+K");
+
+    /* OSC 8 hyperlink hover & Primary+click */
+    cui_input_mouse_move(ui, 20.0f, 16.0f);
+    cui_input_key(ui, CUI_KEY_NONE, false, CUI_MOD_PRIMARY);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm_result r = cui_vterm(ui, "vt2", t);
+    CHECK(r.hovered_link && strcmp(r.hovered_link, "https://better-c-ui.dev") == 0, "OSC 8 hovered_link reported");
+    CHECK(r.clicked_link && strcmp(r.clicked_link, "https://better-c-ui.dev") == 0, "OSC 8 clicked_link reported");
+    CHECK(sink.links == 1 && strcmp(sink.link, "https://better-c-ui.dev") == 0, "on_link callback invoked");
+    CHECK(cui_get_cursor(ui) == CUI_CURSOR_HAND, "Primary+hover over OSC 8 link sets hand cursor");
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_input_key(ui, CUI_KEY_NONE, false, 0);
+
+    /* File drop is pasted shell-quoted AND claimed so app doesn't also process it */
+    sink.out_len = 0;
+    const char *drops[1] = { "/tmp/my file.txt" };
+    cui_input_file_drop(ui, drops, 1, 50.0f, 50.0f);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt2", t);
+    CHECK(cui_dropped_file_count(ui) == 0, "dropped files claimed by terminal");
+    CHECK(strstr(sink.out, "'/tmp/my file.txt'") != NULL, "dropped file path shell-quoted and pasted");
+    cui_end_frame(ui);
+
+    /* Custom word_delimiters on double-click over "foo/bar" (col 5..7) */
+    cui_text_metrics m0 = cui_measure_text(ui, CUI_FONT_MONO, 13.0f, "0", 1);
+    float click_x = 10.0f + 5.5f * m0.width;
+    cui_input_mouse_move(ui, click_x, 16.0f);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt2", t, .word_delimiters = "/");
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt2", t, .word_delimiters = "/");
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt2", t, .word_delimiters = "/");
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    char *sel = cui_vterm_copy_selection(t);
+    CHECK(sel && strcmp(sel, "foo") == 0, "custom word_delimiters splits foo/bar at /");
+    free(sel);
+
+    /* Escape inside a cui_dialog keeps the dialog open while terminal has focus */
+    bool dlg_open = true;
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_dialog(ui, "Term Dialog", &dlg_open) {
+        cui_vterm(ui, "dlg-term", t, .height = CUI_PX(200));
+        cui_set_focus(ui, cui_last_id(ui));
+    }
+    cui_end_frame(ui);
+    /* Frame 2: terminal claims text focus so edit_prev becomes true */
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_dialog(ui, "Term Dialog", &dlg_open) {
+        cui_vterm(ui, "dlg-term", t, .height = CUI_PX(200));
+    }
+    cui_end_frame(ui);
+    /* Frame 3: press Escape -> dialog stays open and terminal gets 0x1B */
+    sink.out_len = 0;
+    cui_input_key(ui, CUI_KEY_ESCAPE, true, 0);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_dialog(ui, "Term Dialog", &dlg_open) {
+        cui_vterm(ui, "dlg-term", t, .height = CUI_PX(200));
+    }
+    cui_end_frame(ui);
+    CHECK(dlg_open, "Escape inside focused terminal does not close parent dialog");
+    CHECK(sink.out_len == 1 && sink.out[0] == 0x1B, "Escape delivered to terminal inside dialog");
+
+    free(fb);
+    cui_vterm_destroy(t);
+    cui_destroy(ui);
+    cui_sw_destroy(sw);
+}
+
+static void test_vterm_regressions(void) {
+    cui_sw_renderer *sw = NULL;
+    mock_plat mp;
+    cui_ctx *ui = make_ctx(&sw, &mp);
+    uint8_t *fb = (uint8_t *)calloc(800 * 500 * 4, 1);
+
+    test_sink sink;
+    memset(&sink, 0, sizeof sink);
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.cols = 40;
+    d.rows = 6;
+    d.scrollback_lines = 50;
+    d.no_pty = true;
+    d.user = &sink;
+    d.on_input = sink_input;
+    d.on_clipboard = sink_clip;
+
+    cui_vterm_session *t = cui_vterm_create(&d);
+
+    /* 1. Empty OSC 52 clears instead of re-emitting previous clipboard */
+    const char *osc52_a = "\x1b]52;c;SGVsbG8=\x07";
+    const char *osc52_empty = "\x1b]52;c;\x07";
+    cui_vterm_feed(t, osc52_a, strlen(osc52_a));
+    CHECK(strcmp(sink.clip, "Hello") == 0, "OSC 52 non-empty payload");
+    cui_vterm_feed(t, osc52_empty, strlen(osc52_empty));
+    CHECK(sink.clip[0] == '\0', "OSC 52 empty payload does not re-emit stale clipboard");
+
+    /* 2. DECSCNM reverse-screen renders normal cells visibly (no double-XOR) */
+    const char *rev_seq = "\x1b[?25l\x1b[?5h\x1b[H\x1b[7mX\x1b[0mY";
+    cui_vterm_feed(t, rev_seq, strlen(rev_seq));
+    cui_vterm_theme dark_th = cui_vterm_theme_preset(CUI_VTERM_THEME_DARK);
+    for (int f = 0; f < 2; f++) {
+        cui_begin_frame(ui, 1.0f / 60.0f);
+        cui_vterm(ui, "vt-reg", t, .theme = &dark_th, .border = -1.0f, .radius = -1.0f, .pad_x = -1.0f, .pad_y = -1.0f);
+        cui_end_frame(ui);
+    }
+    cui_sw_render(sw, cui_get_draw_data(ui), fb, 800, 500, 800 * 4, CUI_SW_RGBA);
+    cui_text_metrics m0 = cui_measure_text(ui, CUI_FONT_MONO, 13.0f, "0", 1);
+    int y_cell_x0 = (int)(m0.width);
+    int y_cell_x1 = (int)(m0.width * 2.0f);
+    int norm_diff = 0;
+    for (int y = 0; y < 18; y++) {
+        for (int x = y_cell_x0; x < y_cell_x1; x++) {
+            uint8_t *p = fb + (y * 800 + x) * 4;
+            if (p[0] != dark_th.fg.r || p[1] != dark_th.fg.g || p[2] != dark_th.fg.b) norm_diff++;
+        }
+    }
+    CHECK(norm_diff > 0, "DECSCNM normal cell 'Y' is visibly rendered on reverse panel");
+    cui_vterm_reset(t, true);
+
+    /* 3. clear(false) does not smear active OSC 8 link across cleared screen */
+    const char *open_link = "\x1b]8;;https://example.com\x07open";
+    cui_vterm_feed(t, open_link, strlen(open_link));
+    cui_vterm_clear(t, false);
+    cui_input_mouse_move(ui, 150.0f, 150.0f);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm_result r = cui_vterm(ui, "vt-reg", t);
+    cui_end_frame(ui);
+    CHECK(r.hovered_link == NULL, "clear(false) clears active OSC 8 link before erasing");
+
+    /* 4. OSC 8 primary-screen links survive alt-screen roundtrip */
+    cui_vterm_clear(t, true);
+    const char *keep_link = "\x1b]8;;https://keep.me\x07" "Docs\x1b]8;;\x07";
+    cui_vterm_feed(t, keep_link, strlen(keep_link));
+    cui_input_mouse_move(ui, 20.0f, 16.0f);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-reg", t);
+    cui_end_frame(ui);
+    CHECK(r.hovered_link && strcmp(r.hovered_link, "https://keep.me") == 0, "OSC 8 link active before alt-screen");
+    const char *alt_rt = "\x1b[?1049hALT\x1b[?1049l";
+    cui_vterm_feed(t, alt_rt, strlen(alt_rt));
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-reg", t);
+    cui_end_frame(ui);
+    CHECK(r.hovered_link && strcmp(r.hovered_link, "https://keep.me") == 0, "OSC 8 primary link preserved after alt-screen");
+
+    /* 5. File drop behind an open modal cui_dialog is not stolen by covered terminal */
+    sink.out_len = 0;
+    sink.out[0] = '\0';
+    bool modal_open = true;
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-reg", t);
+    cui_dialog(ui, "Cover Modal", &modal_open) { cui_text(ui, "Modal content"); }
+    cui_end_frame(ui);
+    const char *drops[1] = { "/tmp/covered.txt" };
+    cui_input_file_drop(ui, drops, 1, 300.0f, 200.0f);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-reg", t);
+    cui_dialog(ui, "Cover Modal", &modal_open) { cui_text(ui, "Modal content"); }
+    CHECK(cui_dropped_file_count(ui) == 1, "modal-covered terminal leaves dropped files unclaimed");
+    cui_end_frame(ui);
+    CHECK(sink.out_len == 0, "modal-covered terminal does not paste dropped files");
+    /* Flush modal state cleanly for subsequent checks */
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-reg", t);
+    cui_end_frame(ui);
+
+    /* 6. Alt+Shift+5 emits ESC '%' and AltGr (Ctrl+Alt + text) forwards UTF-8 text */
+    cui_set_focus(ui, cui_make_id(ui, "vt-reg"));
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-reg", t, .option_as_alt = true);
+    cui_end_frame(ui);
+
+    sink.out_len = 0;
+    sink.out[0] = '\0';
+    cui_input_key(ui, CUI_KEY_5, true, CUI_MOD_ALT | CUI_MOD_SHIFT);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-reg", t, .option_as_alt = true);
+    cui_end_frame(ui);
+    CHECK(sink.out_len == 2 && sink.out[0] == 0x1B && sink.out[1] == '%', "Alt+Shift+5 encodes ESC %");
+
+    sink.out_len = 0;
+    sink.out[0] = '\0';
+    cui_input_key(ui, CUI_KEY_Q, true, CUI_MOD_CTRL | CUI_MOD_ALT);
+    cui_input_text(ui, "@");
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-reg", t);
+    cui_end_frame(ui);
+    CHECK(sink.out_len == 1 && sink.out[0] == '@', "AltGr (Ctrl+Alt + printable text) forwards composed char");
+
+    /* 7. Double-click word drag left keeps full anchor word selected */
+    cui_vterm_clear(t, true);
+    const char *words = "alpha bravo charlie";
+    cui_vterm_feed(t, words, strlen(words));
+    float bravo_x = 10.0f + 8.0f * m0.width;
+    float alpha_x = 10.0f + 2.0f * m0.width;
+    cui_input_mouse_move(ui, bravo_x, 16.0f);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f); cui_vterm(ui, "vt-reg", t); cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60.0f); cui_vterm(ui, "vt-reg", t); cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f); cui_vterm(ui, "vt-reg", t); cui_end_frame(ui);
+    cui_input_mouse_move(ui, alpha_x, 16.0f);
+    cui_begin_frame(ui, 1.0f / 60.0f); cui_vterm(ui, "vt-reg", t); cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60.0f); cui_vterm(ui, "vt-reg", t); cui_end_frame(ui);
+    char *sel = cui_vterm_copy_selection(t);
+    CHECK(sel && strcmp(sel, "alpha bravo") == 0, "double-click drag left preserves full anchor word");
+    free(sel);
+
+    free(fb);
+    cui_vterm_destroy(t);
+    cui_destroy(ui);
+    cui_sw_destroy(sw);
+}
+
+#ifndef _WIN32
+static void test_vterm_posix_pty(void) {
+    test_sink sink;
+    memset(&sink, 0, sizeof sink);
+    const char *const argv[] = { "sh", "-c", "printf 'VTERM_PTY_OK_%s\\n' \"$CUI_VT_ENV\"; exit 42", NULL };
+    const char *const env[] = { "CUI_VT_ENV=PASS", NULL };
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.argv = argv;
+    d.env = env;
+    d.cols = 80;
+    d.rows = 12;
+    d.user = &sink;
+    d.on_exit = sink_exit;
+
+    cui_vterm_session *t = cui_vterm_create(&d);
+    CHECK(t != NULL, "POSIX PTY spawn succeeded");
+    if (!t) return;
+
+    for (int i = 0; i < 200; i++) {
+        cui_vterm_poll(t);
+        if (cui_vterm_has_exited(t)) break;
+        usleep(10000);
+    }
+
+    CHECK(cui_vterm_has_exited(t), "PTY child exited");
+    CHECK(cui_vterm_exit_code(t) == 42, "PTY exit code 42 captured");
+    CHECK(sink.exits == 1 && sink.last_exit == 42, "on_exit callback received 42");
+
+    bool found = false;
+    for (int r = 0; r < cui_vterm_rows(t); r++) {
+        char *line = cui_vterm_get_line_text(t, r);
+        if (line && strstr(line, "VTERM_PTY_OK_PASS") != NULL) found = true;
+        free(line);
+    }
+    CHECK(found, "PTY output VTERM_PTY_OK_PASS rendered into VT grid with env and PATH lookup");
+
+    /* Restarting into no_pty clears exited state */
+    cui_vterm_desc nd;
+    memset(&nd, 0, sizeof nd);
+    nd.no_pty = true;
+    CHECK(cui_vterm_restart(t, &nd), "restart into no_pty succeeds");
+    CHECK(!cui_vterm_has_exited(t) && cui_vterm_exit_code(t) == 0, "restart into no_pty clears exited/exit_code");
+
+    cui_vterm_destroy(t);
+}
+#endif
+
+int main(void) {
+    test_core_input_apis();
+    test_vterm_vt_scrollback_search_selection();
+    test_vterm_widget_input_focus_render();
+    test_vterm_customization_links_dialog_drops();
+    test_vterm_regressions();
+#ifndef _WIN32
+    test_vterm_posix_pty();
+#endif
+    printf("vterm tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

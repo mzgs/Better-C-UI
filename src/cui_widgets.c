@@ -1017,12 +1017,15 @@ void cui_image_ex(cui_ctx *ui, cui_texture tex, const cui_image_opts *o) {
     n->paint_data = p;
 }
 
-typedef struct { cui_paint_fn fn; void *user; } cui__canvas_paint;
+typedef struct { cui_paint_fn fn; void *user; cui_id wheel_id; } cui__canvas_paint;
 static void cui__paint_canvas(cui_ctx *ui, cui_node *n, void *data) {
     cui__canvas_paint *p = data;
-    cui_push_clip(ui, n->rect);
-    p->fn(ui, n->rect, p->user);
-    cui_pop_clip(ui);
+    if (p->wheel_id) cui__paint_wheel_hit(ui, p->wheel_id, n->rect);
+    if (p->fn) {
+        cui_push_clip(ui, n->rect);
+        p->fn(ui, n->rect, p->user);
+        cui_pop_clip(ui);
+    }
 }
 
 cui_canvas_result cui_canvas(cui_ctx *ui, const char *id_str, cui_size w, cui_size h, cui_paint_fn paint, const void *user, size_t user_size) {
@@ -1038,11 +1041,55 @@ cui_canvas_result cui_canvas(cui_ctx *ui, const char *id_str, cui_size w, cui_si
     if (paint) {
         cui__canvas_paint *p = cui__frame_alloc(ui, sizeof *p);
         p->fn = paint;
+        p->wheel_id = 0;
         if (user && user_size) { p->user = cui__frame_alloc(ui, user_size); memcpy(p->user, user, user_size); }
         else p->user = (void *)user;
         ui->nodes[i].paint = cui__paint_canvas;
         ui->nodes[i].paint_data = p;
     }
+    ui->last_id = id;
+    return res;
+}
+
+cui_canvas_state cui_canvas_ex(cui_ctx *ui, const char *id_str, cui_size w, cui_size h,
+                               cui_paint_fn paint, const void *user, size_t user_size,
+                               const cui_canvas_opts *opts) {
+    cui_canvas_opts d;
+    memset(&d, 0, sizeof d);
+    if (!opts) opts = &d;
+    cui_canvas_state res;
+    memset(&res, 0, sizeof res);
+    cui_id id = cui_make_id(ui, id_str ? id_str : "canvas");
+    cui_id wid = opts->capture_wheel ? (id ^ 0x57484C31u) : 0;
+    int iflags = CUI_IF_DRAG;
+    if (opts->focusable) iflags |= CUI_IF_FOCUSABLE;
+    if (opts->text_input) iflags |= CUI_IF_TEXT;
+    cui_interact r = cui__interact(ui, id, iflags);
+    res.id = id;
+    res.rect = cui__prev_rect(ui, id);
+    res.hovered = r.hovered;
+    res.pressed = r.pressed;
+    res.clicked = r.clicked;
+    res.double_clicked = r.double_clicked;
+    res.focused = r.focused;
+    res.focus_visible = r.focus_visible;
+    res.wheel_hovered = wid != 0 && ui->scroll_target == wid;
+    res.covered = cui__layer_covered(ui);
+    res.mouse.x = ui->mx - res.rect.x;
+    res.mouse.y = ui->my - res.rect.y;
+    int first = ui->node_count;
+    int i = cui__leaf(ui, id, w, h);
+    cui__mark_interactive(ui, i, 0);
+    if (paint || wid) {
+        cui__canvas_paint *p = cui__frame_alloc(ui, sizeof *p);
+        p->fn = paint;
+        p->wheel_id = wid;
+        if (user && user_size) { p->user = cui__frame_alloc(ui, user_size); memcpy(p->user, user, user_size); }
+        else p->user = (void *)user;
+        ui->nodes[i].paint = cui__paint_canvas;
+        ui->nodes[i].paint_data = p;
+    }
+    if (opts->keep_ltr) cui__keep_ltr(ui, first);
     ui->last_id = id;
     return res;
 }

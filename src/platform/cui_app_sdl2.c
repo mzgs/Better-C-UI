@@ -36,6 +36,17 @@ static const char *cui__sdl_get_clip(void *user) {
     SDL_free(t);
     return app->clipboard;
 }
+static void cui__sdl_set_ime_rect(void *user, cui_rect caret) {
+    cui__sdl *s = cui__s(user);
+    if (!s) return;
+    float k = s->input_scale > 0.0f ? s->input_scale : 1.0f;
+    SDL_Rect r;
+    r.x = (int)(caret.x * k);
+    r.y = (int)(caret.y * k);
+    r.w = caret.w > 0.0f ? (int)(caret.w * k) : 1;
+    r.h = caret.h > 0.0f ? (int)(caret.h * k) : 1;
+    SDL_SetTextInputRect(&r);
+}
 
 bool cui__plat_init(cui_app *app) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) return false;
@@ -72,6 +83,7 @@ bool cui__plat_init(cui_app *app) {
     pi.set_cursor = cui__sdl_set_cursor;
     pi.set_clipboard = cui__sdl_set_clip;
     pi.get_clipboard = cui__sdl_get_clip;
+    pi.set_text_input_rect = cui__sdl_set_ime_rect;
     cui_set_platform(app->ui, &pi);
     return true;
 }
@@ -161,11 +173,18 @@ static cui_key cui__sdl_key(SDL_Keycode k) {
     case SDLK_END: return CUI_KEY_END;
     case SDLK_PAGEUP: return CUI_KEY_PAGE_UP;
     case SDLK_PAGEDOWN: return CUI_KEY_PAGE_DOWN;
+    case SDLK_INSERT: return CUI_KEY_INSERT;
     case SDLK_MINUS: return CUI_KEY_MINUS;
     case SDLK_EQUALS: return CUI_KEY_EQUAL;
     case SDLK_COMMA: return CUI_KEY_COMMA;
     case SDLK_PERIOD: return CUI_KEY_PERIOD;
     case SDLK_SLASH: return CUI_KEY_SLASH;
+    case SDLK_LEFTBRACKET: return CUI_KEY_LEFT_BRACKET;
+    case SDLK_RIGHTBRACKET: return CUI_KEY_RIGHT_BRACKET;
+    case SDLK_BACKSLASH: return CUI_KEY_BACKSLASH;
+    case SDLK_SEMICOLON: return CUI_KEY_SEMICOLON;
+    case SDLK_QUOTE: return CUI_KEY_APOSTROPHE;
+    case SDLK_BACKQUOTE: return CUI_KEY_GRAVE;
     default: return CUI_KEY_NONE;
     }
 }

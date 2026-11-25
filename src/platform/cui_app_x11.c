@@ -529,11 +529,18 @@ static cui_key cui__x11_key(KeySym ks) {
     case XK_End: case XK_KP_End: return CUI_KEY_END;
     case XK_Page_Up: return CUI_KEY_PAGE_UP;
     case XK_Page_Down: return CUI_KEY_PAGE_DOWN;
+    case XK_Insert: case XK_KP_Insert: return CUI_KEY_INSERT;
     case XK_minus: return CUI_KEY_MINUS;
     case XK_equal: return CUI_KEY_EQUAL;
     case XK_comma: return CUI_KEY_COMMA;
     case XK_period: return CUI_KEY_PERIOD;
     case XK_slash: return CUI_KEY_SLASH;
+    case XK_bracketleft: return CUI_KEY_LEFT_BRACKET;
+    case XK_bracketright: return CUI_KEY_RIGHT_BRACKET;
+    case XK_backslash: return CUI_KEY_BACKSLASH;
+    case XK_semicolon: return CUI_KEY_SEMICOLON;
+    case XK_apostrophe: return CUI_KEY_APOSTROPHE;
+    case XK_grave: return CUI_KEY_GRAVE;
     default: return CUI_KEY_NONE;
     }
 }

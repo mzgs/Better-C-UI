@@ -20,6 +20,7 @@ option(CUI_BUILD_SHARED "Build a shared library" OFF)
 option(CUI_WITH_APP "Include the app layer (windows, events)" ON)
 option(CUI_WEBVIEW "Build the optional native WebView add-on" OFF)
 option(CUI_VIDEO "Build the optional libmpv video playback add-on" OFF)
+option(CUI_VTERM "Build the optional libvterm interactive terminal add-on" OFF)
 option(CUI_DEFAULT_FONTS "Embed Inter, Geist and Lucide" ON)
 option(CUI_STB_IMAGE "Image loading with stb_image" ON)
 option(CUI_IMAGE_ALL_FORMATS "Also decode BMP, GIF and TGA (PNG and JPEG are always on)" OFF)
@@ -171,6 +172,9 @@ if(CUI_VIDEO)
     endif()
     add_subdirectory(addons/video)
 endif()
+if(CUI_VTERM)
+    add_subdirectory(addons/vterm)
+endif()
 
 if(CUI_TEXT_SHAPING)
     target_sources(cui PRIVATE src/cui_bidi.c src/cui_shape.c)
@@ -281,7 +285,7 @@ elseif(CUI_BACKEND STREQUAL "glfw")
 endif()
 configure_file(cmake/cuiConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/cuiConfig.cmake @ONLY)
 write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/cuiConfigVersion.cmake COMPATIBILITY SameMajorVersion)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/cuiConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/cuiConfigVersion.cmake cmake/CuiApp.cmake cmake/FindTreeSitter.cmake cmake/FindMPV.cmake
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/cuiConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/cuiConfigVersion.cmake cmake/CuiApp.cmake cmake/FindTreeSitter.cmake cmake/FindMPV.cmake cmake/FindVTerm.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cui)
 
 # pkg-config

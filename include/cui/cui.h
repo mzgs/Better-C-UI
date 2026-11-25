@@ -237,6 +237,9 @@ typedef enum cui_key {
     CUI_KEY_MINUS, CUI_KEY_EQUAL, CUI_KEY_COMMA, CUI_KEY_PERIOD, CUI_KEY_SLASH,
     CUI_KEY_F1, CUI_KEY_F2, CUI_KEY_F3, CUI_KEY_F4, CUI_KEY_F5, CUI_KEY_F6,
     CUI_KEY_F7, CUI_KEY_F8, CUI_KEY_F9, CUI_KEY_F10, CUI_KEY_F11, CUI_KEY_F12,
+    CUI_KEY_INSERT,
+    CUI_KEY_LEFT_BRACKET, CUI_KEY_RIGHT_BRACKET, CUI_KEY_BACKSLASH,
+    CUI_KEY_SEMICOLON, CUI_KEY_APOSTROPHE, CUI_KEY_GRAVE,
     CUI_KEY_COUNT
 } cui_key;
 
@@ -274,6 +277,7 @@ CUI_API void cui_input_file_drop(cui_ctx *ui, const char *const *paths, int coun
 /* Files dropped this frame (dropzones claim theirs first). */
 CUI_API int cui_dropped_file_count(cui_ctx *ui);
 CUI_API const char *cui_dropped_file(cui_ctx *ui, int index);
+CUI_API void cui_dropped_files_claim(cui_ctx *ui);   /* mark dropped files as consumed for this frame */
 CUI_API bool cui_file_drag_active(cui_ctx *ui);   /* files are being dragged over the window */
 
 /* Platform services. The built-in backends set these. */
@@ -289,19 +293,41 @@ typedef struct cui_platform_iface {
 } cui_platform_iface;
 CUI_API void cui_set_platform(cui_ctx *ui, const cui_platform_iface *platform);
 CUI_API cui_cursor cui_get_cursor(cui_ctx *ui);
+/* Request a pointer cursor for this frame (resets to arrow each frame). */
+CUI_API void cui_set_cursor(cui_ctx *ui, cui_cursor cursor);
+/* Read or write UTF-8 text on the OS clipboard via the platform interface. */
+CUI_API const char *cui_clipboard_get(cui_ctx *ui);
+CUI_API void cui_clipboard_set(cui_ctx *ui, const char *utf8);
 
-/* Queries, useful for app level shortcuts. */
+/* Queries, useful for app level shortcuts and custom interactive widgets. */
 CUI_API bool cui_key_pressed(cui_ctx *ui, cui_key key);          /* pressed this frame (with repeat) */
+CUI_API int cui_key_press_count(cui_ctx *ui, cui_key key);       /* press/repeat count this frame */
+CUI_API void cui_key_consume(cui_ctx *ui, cui_key key);          /* clear this frame's press count */
 CUI_API bool cui_key_down(cui_ctx *ui, cui_key key);
 CUI_API bool cui_shortcut(cui_ctx *ui, int mods, cui_key key);   /* e.g. cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_K) */
 CUI_API int cui_key_mods(cui_ctx *ui);
+/* UTF-8 text typed this frame (control bytes stripped). */
+CUI_API const char *cui_input_text_get(cui_ctx *ui, int *len);
+CUI_API void cui_input_text_consume(cui_ctx *ui);
 CUI_API cui_vec2 cui_mouse_pos(cui_ctx *ui);
 CUI_API bool cui_mouse_down(cui_ctx *ui, cui_mouse_button b);
 CUI_API bool cui_mouse_clicked(cui_ctx *ui, cui_mouse_button b);
-/* True when a text field has keyboard focus (so the app should not treat
- * typing as shortcuts). */
+CUI_API bool cui_mouse_released(cui_ctx *ui, cui_mouse_button b);
+CUI_API int cui_mouse_clicks(cui_ctx *ui);                       /* consecutive left-click count (1, 2, 3...) */
+CUI_API cui_vec2 cui_scroll_delta(cui_ctx *ui);                  /* unconsumed wheel delta in lines (+y up) */
+CUI_API void cui_scroll_consume(cui_ctx *ui);
+CUI_API bool cui_window_focused(cui_ctx *ui);
+/* True when a text field or text-claiming widget (such as a terminal) has
+ * keyboard focus, so the app should not treat typing as shortcuts. */
 CUI_API bool cui_wants_keyboard(cui_ctx *ui);
 CUI_API bool cui_wants_mouse(cui_ctx *ui);
+/* Focus helpers for custom interactive widgets. */
+CUI_API bool cui_is_focused(cui_ctx *ui, cui_id id);
+CUI_API void cui_set_focus(cui_ctx *ui, cui_id id);
+/* Claim keyboard text ownership for a focused custom widget (such as a terminal).
+ * Makes cui_wants_keyboard() return true, optionally keeps Tab from moving focus,
+ * and reports the IME candidate caret rectangle when caret.w or caret.h > 0. */
+CUI_API void cui_claim_text_input(cui_ctx *ui, cui_id id, bool capture_tab, cui_rect caret);
 
 /* ------------------------------------------------------------------------ */
 /* Theme                                                                    */
@@ -4392,6 +4418,28 @@ CUI_API void cui_pop_clip(cui_ctx *ui);
 typedef void (*cui_paint_fn)(cui_ctx *ui, cui_rect rect, void *user);
 typedef struct cui_canvas_result { cui_rect rect; bool hovered, pressed, clicked; cui_vec2 mouse; } cui_canvas_result;
 CUI_API cui_canvas_result cui_canvas(cui_ctx *ui, const char *id, cui_size width, cui_size height, cui_paint_fn paint, const void *user, size_t user_size);
+
+/* Extended interactive canvas with optional keyboard focus, text-input focus
+ * behavior, wheel capture and forced left-to-right layout. */
+typedef struct cui_canvas_opts {
+    int _;
+    bool focusable;        /* participates in Tab focus order and receives click focus */
+    bool text_input;       /* suppresses Enter/Space button activation while focused */
+    bool capture_wheel;    /* captures mouse wheel events when hovered */
+    bool keep_ltr;         /* keeps left-to-right layout inside RTL interfaces */
+} cui_canvas_opts;
+typedef struct cui_canvas_state {
+    cui_id id;
+    cui_rect rect;
+    cui_vec2 mouse;
+    bool hovered, pressed, clicked, double_clicked;
+    bool focused, focus_visible;
+    bool wheel_hovered;    /* true when this canvas is the active wheel target */
+    bool covered;          /* true when covered by a higher popup or modal layer */
+} cui_canvas_state;
+CUI_API cui_canvas_state cui_canvas_ex(cui_ctx *ui, const char *id, cui_size width, cui_size height,
+                                       cui_paint_fn paint, const void *user, size_t user_size,
+                                       const cui_canvas_opts *opts);
 
 /* Persistent per-id storage for your own components (zeroed on first use).
  * State not used for about 300 frames is freed (and zeroed again if it comes

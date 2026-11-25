@@ -120,6 +120,8 @@ On macOS the video-enabled build also creates `build/examples/video.app`, bundli
 
 The [optional Tree-sitter add-on](docs/integration.md#optional-tree-sitter-highlighting) adds grammar-based editor and code-block highlighting with `CUI_TREE_SITTER=ON` and the separate `cui::tree_sitter` target. Applications supply the runtime, grammars and queries; the built-in highlighter stays the default. Enable `CUI_TREE_SITTER_DEMO` for a [native editor with GPUI Kit’s grammar set and a language picker](examples/tree_sitter/README.md).
 
+The optional [libvterm terminal add-on](docs/integration.md#optional-libvterm-terminal) uses `CUI_VTERM=ON` and `cui::vterm` (`<cui/cui_vterm.h>`). It provides a full interactive VT100/xterm-256color/truecolor terminal emulator with POSIX `forkpty` and Windows ConPTY support, reflowable scrollback, search, selection/copy, mouse and focus reporting, bracketed paste, OSC title/bell/OSC 52 hooks, and customizable themes. Try `./build/examples/terminal`; libvterm stays outside the core.
+
 ## Install
 
 You need a C99 compiler and CMake 3.14 or newer. With CMake:

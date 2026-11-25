@@ -525,6 +525,7 @@ struct cui_ctx {
     cui_id modal_layer, prev_modal_layer;               /* topmost open modal */
     int modal_z, prev_modal_z;
     bool edit_prev;                                     /* a text field had focus last frame */
+    bool text_focus;                                    /* custom widget claimed text input */
     double hover_start;
     cui_id layer_stack[32]; int layer_depth;   /* current floating layer while building */
     cui_id current_layer;

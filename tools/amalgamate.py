@@ -28,6 +28,7 @@ Compile and link it explicitly with the matching core and the platform browser S
 The Tree-sitter add-on is emitted as cui_tree_sitter.h + cui_tree_sitter.c; compile
 it separately and link the runtime and your chosen grammar.
 The libmpv add-on is emitted as cui_mpv.h + cui_mpv.c; compile separately and link libmpv.
+The libvterm add-on is emitted as cui_vterm.h + cui_vterm.c; compile separately and link libvterm.
 """
 import os
 import re
@@ -205,6 +206,18 @@ def build_video(header_seen):
     return header.text(), source.text()
 
 
+def build_vterm(header_seen):
+    header = Emitter()
+    header.seen = set(header_seen)
+    header.file("include/cui/cui_vterm.h")
+    source = Emitter()
+    source.seen = set(header.seen)
+    source("#ifndef CUI_NO_APP\n#define CUI_VTERM_WITH_APP 1\n#endif\n")
+    source.file("addons/vterm/cui_vterm_pty.c")
+    source.file("addons/vterm/cui_vterm.c")
+    return header.text(), source.text()
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build", "amalgamation")
     os.makedirs(out, exist_ok=True)
@@ -238,7 +251,13 @@ def main():
         f.write(banner("optional libmpv add-on header") + inc_cui + video_header)
     with open(os.path.join(out, "cui_mpv.c"), "w", encoding="utf-8") as f:
         f.write(banner("optional libmpv add-on") + POSIX + '#include "cui_mpv.h"\n' + video_source)
-    for name in ["cui.h", "cui.c", "cui_single.h", "cui_webview.h", "cui_webview.c", "cui_tree_sitter.h", "cui_tree_sitter.c", "cui_mpv.h", "cui_mpv.c"]:
+    vt_header, vt_source = build_vterm(he.seen)
+    vt_gnu = "#if !defined(_WIN32) && !defined(_GNU_SOURCE)\n#define _GNU_SOURCE\n#endif\n"
+    with open(os.path.join(out, "cui_vterm.h"), "w", encoding="utf-8") as f:
+        f.write(banner("optional libvterm add-on header") + inc_cui + vt_header)
+    with open(os.path.join(out, "cui_vterm.c"), "w", encoding="utf-8") as f:
+        f.write(banner("optional libvterm add-on") + vt_gnu + POSIX + '#include "cui_vterm.h"\n' + vt_source)
+    for name in ["cui.h", "cui.c", "cui_single.h", "cui_webview.h", "cui_webview.c", "cui_tree_sitter.h", "cui_tree_sitter.c", "cui_mpv.h", "cui_mpv.c", "cui_vterm.h", "cui_vterm.c"]:
         p = os.path.join(out, name)
         print(f"  {name:13} {os.path.getsize(p) // 1024:6d} KB  {p}")
 

@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <imm.h>
 
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
@@ -156,11 +157,18 @@ static cui_key cui__win32_key(WPARAM vk) {
     case VK_END: return CUI_KEY_END;
     case VK_PRIOR: return CUI_KEY_PAGE_UP;
     case VK_NEXT: return CUI_KEY_PAGE_DOWN;
+    case VK_INSERT: return CUI_KEY_INSERT;
     case VK_OEM_MINUS: return CUI_KEY_MINUS;
     case VK_OEM_PLUS: return CUI_KEY_EQUAL;
     case VK_OEM_COMMA: return CUI_KEY_COMMA;
     case VK_OEM_PERIOD: return CUI_KEY_PERIOD;
     case VK_OEM_2: return CUI_KEY_SLASH;
+    case VK_OEM_4: return CUI_KEY_LEFT_BRACKET;
+    case VK_OEM_6: return CUI_KEY_RIGHT_BRACKET;
+    case VK_OEM_5: return CUI_KEY_BACKSLASH;
+    case VK_OEM_1: return CUI_KEY_SEMICOLON;
+    case VK_OEM_7: return CUI_KEY_APOSTROPHE;
+    case VK_OEM_3: return CUI_KEY_GRAVE;
     default: return CUI_KEY_NONE;
     }
 }
@@ -174,6 +182,36 @@ static void cui__win32_set_cursor(void *user, cui_cursor c) {
     GetCursorPos(&p);
     ScreenToClient(w->hwnd, &p);
     if (p.x >= 0 && p.y >= 0 && p.x < w->width && p.y < w->height) SetCursor(w->cursors[c]);
+}
+
+static void cui__win32_set_ime_rect(void *user, cui_rect caret) {
+    cui_app *app = user;
+    cui__win32 *w = cui__w(app);
+    if (!w || !w->hwnd) return;
+    HIMC imc = ImmGetContext(w->hwnd);
+    if (!imc) return;
+    float s = w->scale > 0.0f ? w->scale : 1.0f;
+    LONG x = (LONG)(caret.x * s);
+    LONG y = (LONG)(caret.y * s);
+    LONG r = (LONG)((caret.x + caret.w) * s);
+    LONG b = (LONG)((caret.y + caret.h) * s);
+    COMPOSITIONFORM cf;
+    memset(&cf, 0, sizeof cf);
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos.x = x;
+    cf.ptCurrentPos.y = y;
+    ImmSetCompositionWindow(imc, &cf);
+    CANDIDATEFORM cdf;
+    memset(&cdf, 0, sizeof cdf);
+    cdf.dwStyle = CFS_EXCLUDE;
+    cdf.ptCurrentPos.x = x;
+    cdf.ptCurrentPos.y = b;
+    cdf.rcArea.left = x;
+    cdf.rcArea.top = y;
+    cdf.rcArea.right = r > x ? r : x + 1;
+    cdf.rcArea.bottom = b > y ? b : y + 1;
+    ImmSetCandidateWindow(imc, &cdf);
+    ImmReleaseContext(w->hwnd, imc);
 }
 
 static void cui__win32_set_clip(void *user, const char *utf8) {
@@ -423,6 +461,7 @@ bool cui__plat_init(cui_app *app) {
     pi.set_clipboard = cui__win32_set_clip;
     pi.get_clipboard = cui__win32_get_clip;
     pi.set_cursor = cui__win32_set_cursor;
+    pi.set_text_input_rect = cui__win32_set_ime_rect;
     cui_set_platform(app->ui, &pi);
     return true;
 }
