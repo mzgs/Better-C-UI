@@ -339,6 +339,14 @@ static void cui__blend_run(uint8_t *p, int n, cui__px o, bool bgra, cui__blend_l
     }
 }
 
+typedef struct { float gamma; float t[256]; } cui__sw_gamma_lut;
+
+static inline float cui__sw_text_cov(float cov, float gamma) {
+    if (gamma > 0.0f && isfinite(gamma) && cov > 0.0f && fabsf(gamma - 1.0f) > 1e-4f)
+        return powf(cov, gamma);
+    return cov;
+}
+
 static void cui__raster_tri(const cui__sw_job *job, const cui_vertex *a, const cui_vertex *b, const cui_vertex *c,
                             const cui__sw_tex *tex, int cx0, int cy0, int cx1, int cy1) {
     float area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
@@ -403,6 +411,7 @@ static void cui__raster_tri(const cui__sw_job *job, const cui_vertex *a, const c
             } else if (mode == CUI_SHADE_TEXT) {
                 float u = a->u * w0 + b->u * w1 + c->u * w2, v = a->v * w0 + b->v * w1 + c->v * w2;
                 float cov = tex && tex->fmt == CUI_TEXTURE_R8 ? cui__sample_r8(tex, u, v) : 1.0f;
+                cov = cui__sw_text_cov(cov, bw);
                 float al = ca * cov;
                 o.r = cr * al; o.g = cg * al; o.b = cb * al; o.a = al;
             } else {
@@ -439,7 +448,8 @@ static void cui__raster_tri(const cui__sw_job *job, const cui_vertex *a, const c
  * barycentrics, linear local coordinates and early outs for the interior of
  * rounded rectangles. Returns false when the quad does not qualify. */
 static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const cui_vertex *v1, const cui_vertex *v2,
-                             const cui_vertex *v3, const cui__sw_tex *tex, int cx0, int cy0, int cx1, int cy1) {
+                             const cui_vertex *v3, const cui__sw_tex *tex, int cx0, int cy0, int cx1, int cy1,
+                             cui__sw_gamma_lut *glut) {
     if (v0->y != v1->y || v1->x != v2->x || v2->y != v3->y || v3->x != v0->x) return false;
     if (v0->x >= v1->x || v0->y >= v3->y) return false;
     if (memcmp(&v0->color, &v1->color, 4) != 0 || memcmp(&v2->color, &v3->color, 4) != 0) return false;
@@ -458,6 +468,12 @@ static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const
     float bcr = v0->border_color.r / 255.0f, bcg = v0->border_color.g / 255.0f, bcb = v0->border_color.b / 255.0f, bca = v0->border_color.a / 255.0f;
     float du = (v1->u - v0->u) / qw, dv = (v3->v - v0->v) / qh;
     bool text_exact = mode == CUI_SHADE_TEXT && tex && fabsf(du * (float)tex->w - 1.0f) < 0.001f && fabsf(dv * (float)tex->h - 1.0f) < 0.001f;
+    bool use_gamma = mode == CUI_SHADE_TEXT && bw > 0.0f && isfinite(bw) && fabsf(bw - 1.0f) > 1e-4f;
+    if (use_gamma && text_exact && glut->gamma != bw) {
+        glut->t[0] = 0.0f;
+        for (int i = 1; i < 256; i++) glut->t[i] = powf((float)i / 255.0f, bw);
+        glut->gamma = bw;
+    }
     cui__blend_lut lut;
     lut.ok = false;
     for (int y = y0; y < y1; y++) {
@@ -490,8 +506,11 @@ static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const
                     if (txi < 0 || txi >= tex->w || tyi < 0 || tyi >= tex->h) continue;
                     uint8_t t = tex->data[(size_t)tyi * (size_t)tex->w + (size_t)txi];
                     if (!t) continue;
-                    cov = t / 255.0f;
-                } else cov = cui__sample_r8(tex, v0->u + (px - qx0) * du, vv);
+                    cov = use_gamma ? glut->t[t] : (float)t / 255.0f;
+                } else {
+                    cov = cui__sample_r8(tex, v0->u + (px - qx0) * du, vv);
+                    if (use_gamma && cov > 0.0f) cov = powf(cov, bw);
+                }
                 float al = ca * cov;
                 cui__px o = { cr * al, cg * al, cb * al, al };
                 cui__blend(row + (size_t)x * 4, o, bgra);
@@ -575,6 +594,8 @@ static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const
 static void cui__sw_run(cui__sw_job *job) {
     const cui_draw_data *dd = job->dd;
     cui_sw_renderer *r = job->r;
+    cui__sw_gamma_lut glut;
+    glut.gamma = -1.0f;
     for (int ci = 0; ci < dd->command_count; ci++) {
         const cui_draw_cmd *cmd = &dd->commands[ci];
         int cx0 = CUI_MAX(job->x0, (int)floorf(cmd->clip.x));
@@ -588,7 +609,7 @@ static void cui__sw_run(cui__sw_job *job) {
             const uint32_t *ix = dd->indices + cmd->index_offset + k;
             if (k + 5 < cmd->index_count && ix[3] == ix[0] && ix[4] == ix[2] && ix[1] == ix[0] + 1 && ix[2] == ix[0] + 2 && ix[5] == ix[0] + 3) {
                 const cui_vertex *q = &dd->vertices[ix[0]];
-                if (cui__raster_quad(job, &q[0], &q[1], &q[2], &q[3], tex, cx0, cy0, cx1, cy1)) { k += 3; continue; }
+                if (cui__raster_quad(job, &q[0], &q[1], &q[2], &q[3], tex, cx0, cy0, cx1, cy1, &glut)) { k += 3; continue; }
             }
             cui__raster_tri(job, &dd->vertices[ix[0]], &dd->vertices[ix[1]], &dd->vertices[ix[2]], tex, cx0, cy0, cx1, cy1);
         }

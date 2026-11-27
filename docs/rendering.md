@@ -32,7 +32,7 @@ Draw commands in order. Each command changes at most the scissor and the texture
 | `lx, ly` | float | Position relative to the shape's center, pixels |
 | `hw, hh` | float | Half width and half height of the shape |
 | `r_tl, r_tr, r_br, r_bl` | float | Corner radii |
-| `border` | float | Border width (rounded rectangles) or blur sigma (shadows) |
+| `border` | float | Border width (rounded rectangles), blur sigma (shadows), or coverage gamma exponent (text; `<= 0` leaves coverage linear) |
 | `mode` | float | Shading mode, see below |
 | `color` | 4 × u8 | Fill color, straight alpha, interpolated |
 | `border_color` | 4 × u8 | Border color, constant per shape |
@@ -41,7 +41,7 @@ All fields except `x, y, u, v, lx, ly, color` are the same for every vertex of a
 
 | Mode | Value | Shading |
 |---|---|---|
-| `CUI_SHADE_TEXT` | 0 | `color` × atlas red channel (coverage) |
+| `CUI_SHADE_TEXT` | 0 | `color` × `pow(atlas.r, border)` when `border > 0` (linear coverage otherwise) |
 | `CUI_SHADE_RRECT` | 1 | Signed distance rounded rectangle with optional border |
 | `CUI_SHADE_SHADOW` | 2 | Gaussian blurred rounded rectangle |
 | `CUI_SHADE_IMAGE` | 3 | RGBA texture × `color`, masked by the rounded rectangle |
@@ -79,7 +79,13 @@ void main() {
     int mode = int(v_params.y + 0.5);
     vec4 c = v_color;
     if (mode == 4) { frag = vec4(c.rgb * c.a, c.a); return; }
-    if (mode == 0) { float a = c.a * texture(u_tex, v_uv).r; frag = vec4(c.rgb * a, a); return; }
+    if (mode == 0) {
+        float cov = texture(u_tex, v_uv).r;
+        if (v_params.x > 0.0 && cov > 0.0) cov = pow(cov, v_params.x);
+        float a = c.a * cov;
+        frag = vec4(c.rgb * a, a);
+        return;
+    }
     float d = sd_rrect(v_local, v_half, v_radii);
     if (mode == 1) {
         float outer = clamp(0.5 - d, 0.0, 1.0);

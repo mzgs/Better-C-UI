@@ -22,6 +22,8 @@ What changed in Better-C-UI, newest first. Component previews and desktop exampl
 
 ### Changed
 
+- **Luminance-aware text antialiasing and quarter-pixel subpixel positioning**: the glyph atlas now stores raw linear coverage and applies a per-color coverage gamma exponent (`v.border` / `v_params.x` in `CUI_SHADE_TEXT`) in both the OpenGL and software renderers—boosting dark-surface antialiased edges (`~0.58`, including colored and muted ink) while keeping light-surface text crisp (`~1.08`) and preserving contrast on inverted buttons/badges. Horizontal glyph subpixel positioning now rounds to the nearest quarter-pixel (4 bins, ±0.125 px max error) instead of flooring to thirds.
+
 - **Default embedded fonts and lazy OS fallback**: replaced Geist and Geist Mono with **Inter** for all UI and display text (`CUI_FONT_DISPLAY` now uses Inter Medium) and **JetBrains Mono** (`CUI_FONT_MONO`, subset with full Latin Extended-A / Turkish and common terminal symbols). Missing glyphs now lazily fall back to matching OS system fonts on macOS, Windows and Linux (opt out with `cui_ctx_desc.no_system_fonts`).
 
 - **Tree-sitter is a separate add-on** in `addons/tree_sitter/`: link `cui::tree_sitter` (installed packages request `COMPONENTS tree_sitter`). Editor/code-block options use `.highlighter = cui_tree_sitter_highlighter(document)` in place of `.tree_sitter`. The core exposes a generic `cui_code_highlighter` hook and has no Tree-sitter dependency, including when the add-on is built. Amalgamated and pkg-config distributions provide separate add-on artifacts.

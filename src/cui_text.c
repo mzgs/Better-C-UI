@@ -936,8 +936,32 @@ float cui__text_min_width(cui_ctx *ui, cui_font font, float size, const char *te
 
 /* ---- atlas ---- */
 
-static uint8_t cui__gamma_lut[256];
-static bool cui__gamma_ready;
+/* Nearest quarter-pixel horizontal quantization (4 bins: 0, 0.25, 0.5, 0.75),
+ * keeping placement error within ±0.125 px with zero directional bias. */
+static inline float cui__subpx_quant(float pen, int *out_subpx) {
+    float q = floorf(pen * 4.0f + 0.5f);
+    float fl = floorf(q * 0.25f);
+    int subpx = (int)(q - fl * 4.0f);
+    *out_subpx = CUI_CLAMP(subpx, 0, 3);
+    return fl;
+}
+
+/* Per-color coverage gamma exponent for premultiplied sRGB blending.
+ * The glyph atlas stores linear analytic coverage from stb_truetype. Blending
+ * linear coverage in sRGB space starves antialiased edges of light text on
+ * dark surfaces (needs ~cov^0.58) and slightly thickens dark text on light
+ * surfaces (needs ~cov^1.08). Mid-tone ink (muted labels, syntax/status
+ * colors) uses the theme background luminance to infer polarity, while very
+ * bright or very dark ink overrides it (e.g. light text on dark buttons in a
+ * light theme, or dark text on bright accent buttons in a dark theme). */
+static inline float cui__text_gamma(cui_ctx *ui, cui_color c) {
+    float luma = (0.2126f * (float)c.r + 0.7152f * (float)c.g + 0.0722f * (float)c.b) / 255.0f;
+    cui_color bg = ui->theme.colors[CUI_TOKEN_BACKGROUND];
+    float bg_luma = (0.2126f * (float)bg.r + 0.7152f * (float)bg.g + 0.0722f * (float)bg.b) / 255.0f;
+    float mid = 0.22f + 0.56f * bg_luma;
+    float t = cui__clampf((luma - mid) / 0.24f + 0.5f, 0.0f, 1.0f);
+    return 1.08f - 0.50f * t;
+}
 
 static void cui__atlas_grow(cui_ctx *ui) {
     int nw = ui->atlas_w * 2, nh = ui->atlas_h * 2;
@@ -981,13 +1005,9 @@ static cui_glyph *cui__glyph_get(cui_ctx *ui, cui_font font, int gi, float px_si
         cui_glyph *g = &ui->glyphs[i];
         if (g->key_cp == (uint32_t)gi && g->font == font && g->size_q == sq && g->subpx == subpx) { g->stamp = (uint32_t)ui->frame; return g; }
     }
-    if (!cui__gamma_ready) {
-        for (int i = 0; i < 256; i++) cui__gamma_lut[i] = (uint8_t)(powf(i / 255.0f, 0.82f) * 255.0f + 0.5f);
-        cui__gamma_ready = true;
-    }
     cui_font_data *fd = &ui->fonts[font];
     float scale = stbtt_ScaleForMappingEmToPixels(&fd->info, sq / 4.0f);
-    float shift = subpx / 3.0f;
+    float shift = subpx * 0.25f;
     int x0, y0, x1, y1;
     stbtt_GetGlyphBitmapBoxSubpixel(&fd->info, gi, scale, scale, shift, 0, &x0, &y0, &x1, &y1);
     int w = x1 - x0, hgt = y1 - y0;
@@ -996,12 +1016,6 @@ static cui_glyph *cui__glyph_get(cui_ctx *ui, cui_font font, int gi, float px_si
         if (!cui__atlas_pack(ui, w, hgt, &ax, &ay)) { ui->atlas_reset_pending = true; return NULL; }
         uint8_t *dst = ui->atlas + (size_t)ay * (size_t)ui->atlas_w + (size_t)ax;
         stbtt_MakeGlyphBitmapSubpixel(&fd->info, dst, w, hgt, ui->atlas_w, scale, scale, shift, 0, gi);
-        if (!fd->is_icon) {
-            for (int y = 0; y < hgt; y++) {
-                uint8_t *row = dst + (size_t)y * (size_t)ui->atlas_w;
-                for (int x = 0; x < w; x++) row[x] = cui__gamma_lut[row[x]];
-            }
-        }
         if (!ui->atlas_dirty) { ui->dirty_x0 = ax; ui->dirty_y0 = ay; ui->dirty_x1 = ax + w; ui->dirty_y1 = ay + hgt; }
         else {
             ui->dirty_x0 = CUI_MIN(ui->dirty_x0, ax); ui->dirty_y0 = CUI_MIN(ui->dirty_y0, ay);
@@ -1291,26 +1305,29 @@ paint:
     if (draw && isfinite(size) && size > 0) {
         float scale = ui->scale;
         float baseline = roundf((y + base_ascent * size) * scale);
+        float base_gamma = cui__text_gamma(ui, color);
         for (int j = 0; j < cached->count; j++) {
             cui_shaped_glyph *sg = &cached->glyphs[j];
             float gx = sg->x;
             if (sg->id <= 0 || x + gx > max_x) continue;
-            float px = (x + gx) * scale, fl = floorf(px);
-            int subpx = CUI_MIN(2, (int)((px - fl) * 3));
+            int subpx;
+            float fl = cui__subpx_quant((x + gx) * scale, &subpx);
             float gy = baseline - sg->y * scale;
             cui_color gc = color;
+            float gamma = base_gamma;
             if (ui->text_fx) {
                 float dy = 0;
                 gc = ui->text_fx(ui, ui->text_fx_data, ui->text_fx_base + sg->start,
                     x + gx, ui->text_fx_line_y, &dy, color);
                 gy += roundf(dy * scale);
+                gamma = cui__text_gamma(ui, gc);
             }
             cui_glyph *g = cui__glyph_get(ui, sg->font, sg->id, size * scale, subpx);
             if (g && g->w && gc.a) {
                 float iw = 1.0f / ui->atlas_w, ih = 1.0f / ui->atlas_h;
                 float qx = fl + g->x0, qy = gy + g->y0;
                 cui__draw_glyph_quad(ui, qx, qy, qx + g->w, qy + g->h,
-                    g->ax * iw, g->ay * ih, (g->ax + g->w) * iw, (g->ay + g->h) * ih, gc);
+                    g->ax * iw, g->ay * ih, (g->ax + g->w) * iw, (g->ay + g->h) * ih, gc, gamma);
             }
         }
     }
@@ -1358,16 +1375,15 @@ static void cui__draw_run(cui_ctx *ui, cui_font font, float size, float x, float
     float baseline = y + base_ascent * size;
     if (base_icon) baseline = y + size;
     float by_px = roundf(baseline * s);
+    float base_gamma = cui__text_gamma(ui, color);
     cui__glyph_iter it;
     cui__iter_init(&it, ui, font, size, text, len, tabular);
     while (cui__iter_next(&it)) {
         if (it.gx + x > max_x) break;
         if (it.cp == ' ' || it.cp == '\n' || it.cp == '\t' || !it.gi) continue;
         float gs_px = it.gsize * s;
-        float pen = (x + it.gx + it.center_off) * s;
-        float fl = floorf(pen);
-        int subpx = (int)((pen - fl) * 3.0f);
-        if (subpx > 2) subpx = 2;
+        int subpx;
+        float fl = cui__subpx_quant((x + it.gx + it.center_off) * s, &subpx);
         float gy = by_px;
         cui_font_data *gfd = &ui->fonts[it.gfont];
         if (gfd->is_icon && it.gfont != font) {
@@ -1379,18 +1395,20 @@ static void cui__draw_run(cui_ctx *ui, cui_font font, float size, float x, float
         }
         if (gs_px < 1) continue;
         cui_color gc = color;
+        float gamma = base_gamma;
         if (ui->text_fx) {
             float dy = 0;
             gc = ui->text_fx(ui, ui->text_fx_data, ui->text_fx_base + it.start, x + it.gx, ui->text_fx_line_y, &dy, color);
             if (gc.a == 0) continue;
             gy += roundf(dy * s);
+            gamma = cui__text_gamma(ui, gc);
         }
         cui_glyph *g = cui__glyph_get(ui, it.gfont, it.gi, gs_px, subpx);
         if (!g || !g->w) continue;
         float inv_w = 1.0f / (float)ui->atlas_w, inv_h = 1.0f / (float)ui->atlas_h;
         float qx0 = fl + g->x0, qy0 = gy + g->y0;
         cui__draw_glyph_quad(ui, qx0, qy0, qx0 + g->w, qy0 + g->h,
-                             g->ax * inv_w, g->ay * inv_h, (g->ax + g->w) * inv_w, (g->ay + g->h) * inv_h, gc);
+                             g->ax * inv_w, g->ay * inv_h, (g->ax + g->w) * inv_w, (g->ay + g->h) * inv_h, gc, gamma);
     }
 }
 

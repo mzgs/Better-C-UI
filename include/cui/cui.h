@@ -4469,7 +4469,7 @@ typedef struct cui_vertex {
     float lx, ly;          /* position relative to the shape center, pixels */
     float hw, hh;          /* half size of the shape, pixels */
     float r_tl, r_tr, r_br, r_bl;  /* corner radii, pixels */
-    float border;          /* border width (RRECT) or blur sigma (SHADOW) */
+    float border;          /* border width (RRECT), blur sigma (SHADOW), or coverage gamma (TEXT; <= 0 = linear) */
     float mode;            /* CUI_SHADE_* */
     cui_color color;       /* fill */
     cui_color border_color;

@@ -7796,6 +7796,121 @@ static void test_system_font_fallback(void) {
     cui_destroy(ui);
 }
 
+/* ---- text coverage gamma and quarter-pixel subpixel rounding ---- */
+typedef struct {
+    cui_color col;
+    float x;
+    const char *text;
+} text_gamma_ctx;
+
+static void build_text_gamma(cui_ctx *ui, void *u) {
+    text_gamma_ctx *c = u;
+    cui_draw_text(ui, CUI_FONT_BODY, 14.0f, (cui_vec2){ c->x, 20.0f }, c->col, c->text, -1);
+}
+
+static float first_text_gamma(const cui_draw_data *dd) {
+    for (int i = 0; i < dd->vertex_count; i++)
+        if ((int)(dd->vertices[i].mode + 0.5f) == CUI_SHADE_TEXT) return dd->vertices[i].border;
+    return -1.0f;
+}
+
+static float first_text_x0(const cui_draw_data *dd) {
+    for (int i = 0; i < dd->vertex_count; i++)
+        if ((int)(dd->vertices[i].mode + 0.5f) == CUI_SHADE_TEXT) return dd->vertices[i].x;
+    return -1.0f;
+}
+
+static void test_text_gamma_and_subpx(void) {
+    printf("text: luminance-aware coverage gamma and nearest quarter-pixel positioning\n");
+    cui_ctx *ui = new_ctx();
+    cui_set_reduced_motion(ui, true);
+    cui_set_viewport(ui, 320, 80, 1);
+
+    /* Dark theme: white, colored, and muted ink get light-on-dark gamma (~0.58);
+     * dark ink (e.g. on a bright button) still gets dark-on-light gamma (~1.08). */
+    cui_set_theme(ui, CUI_THEME_DARK);
+    text_gamma_ctx tc = { { 229, 229, 232, 255 }, 10.0f, "mcode_ui_diff.c" };
+    run(ui, build_text_gamma, &tc, 1);
+    float g_dark_white = first_text_gamma(cui_get_draw_data(ui));
+    CHECK(g_dark_white > 0.5f && g_dark_white < 0.65f);
+
+    tc.col = (cui_color){ 91, 156, 246, 255 };   /* blue status filename on dark */
+    run(ui, build_text_gamma, &tc, 1);
+    float g_dark_blue = first_text_gamma(cui_get_draw_data(ui));
+    CHECK(g_dark_blue > 0.5f && g_dark_blue < 0.65f);
+
+    tc.col = (cui_color){ 20, 20, 22, 255 };     /* dark label on bright button in dark theme */
+    run(ui, build_text_gamma, &tc, 1);
+    float g_dark_inv = first_text_gamma(cui_get_draw_data(ui));
+    CHECK(g_dark_inv > 1.0f && g_dark_inv < 1.15f);
+
+    /* Light theme: dark and colored ink get ~1.08; white ink (e.g. on dark button) gets ~0.58. */
+    cui_set_theme(ui, CUI_THEME_LIGHT);
+    tc.col = (cui_color){ 20, 20, 22, 255 };
+    run(ui, build_text_gamma, &tc, 1);
+    float g_light_black = first_text_gamma(cui_get_draw_data(ui));
+    CHECK(g_light_black > 1.0f && g_light_black < 1.15f);
+
+    tc.col = (cui_color){ 37, 99, 235, 255 };
+    run(ui, build_text_gamma, &tc, 1);
+    float g_light_blue = first_text_gamma(cui_get_draw_data(ui));
+    CHECK(g_light_blue > 1.0f && g_light_blue < 1.15f);
+
+    tc.col = (cui_color){ 255, 255, 255, 255 };
+    run(ui, build_text_gamma, &tc, 1);
+    float g_light_inv = first_text_gamma(cui_get_draw_data(ui));
+    CHECK(g_light_inv > 0.5f && g_light_inv < 0.65f);
+
+    /* Nearest quarter-pixel rounding: x = 10.95 rounds up by +1 px relative to x = 10.00. */
+    tc = (text_gamma_ctx){ { 20, 20, 22, 255 }, 10.0f, "o" };
+    run(ui, build_text_gamma, &tc, 1);
+    float x_10 = first_text_x0(cui_get_draw_data(ui));
+    tc.x = 10.95f;
+    run(ui, build_text_gamma, &tc, 1);
+    float x_1095 = first_text_x0(cui_get_draw_data(ui));
+    CHECK(fabsf((x_1095 - x_10) - 1.0f) < 0.01f);
+
+    /* Software renderer: coverage gamma on a half-covered R8 texel matches pow(cov, gamma),
+     * 0/non-finite gamma falls back to linear, and quad/triangle paths agree. */
+    cui_sw_renderer *sw = cui_sw_create();
+    cui_renderer_iface swi = cui_sw_iface(sw);
+    uint8_t cov_tex[4] = { 128, 128, 128, 128 };
+    cui_texture tid = swi.texture_create(swi.user, 2, 2, CUI_TEXTURE_R8, cov_tex);
+    float gammas[5] = { 0.0f, 1.0f, 0.58f, 1.08f, (float)NAN };
+    uint8_t out_r[5] = { 0 }, tri_r[5] = { 0 };
+    for (int k = 0; k < 5; k++) {
+        cui_vertex v[4];
+        memset(v, 0, sizeof v);
+        float px[4] = { 0, 2, 2, 0 }, py[4] = { 0, 0, 2, 2 };
+        float uu[4] = { 0, 1, 1, 0 }, vv[4] = { 0, 0, 1, 1 };
+        for (int i = 0; i < 4; i++) {
+            v[i].x = px[i]; v[i].y = py[i]; v[i].u = uu[i]; v[i].v = vv[i];
+            v[i].border = gammas[k]; v[i].mode = CUI_SHADE_TEXT;
+            v[i].color = (cui_color){ 255, 255, 255, 255 };
+        }
+        uint32_t ix_quad[6] = { 0, 1, 2, 0, 2, 3 };
+        cui_draw_cmd cmd = { { 0, 0, 4, 4 }, tid, 0, 6 };
+        cui_draw_data dd = { v, 4, ix_quad, 6, &cmd, 1, 4, 4, { 0, 0, 0, 255 }, tid };
+        uint8_t buf[4 * 4 * 4];
+        cui_sw_render(sw, &dd, buf, 4, 4, 4 * 4, CUI_SW_RGBA);
+        out_r[k] = buf[0];
+        /* Single triangle bypasses cui__raster_quad and exercises cui__raster_tri. */
+        uint32_t ix_tri[3] = { 0, 1, 3 };
+        cui_draw_cmd cmd_tri = { { 0, 0, 4, 4 }, tid, 0, 3 };
+        cui_draw_data dd_tri = { v, 4, ix_tri, 3, &cmd_tri, 1, 4, 4, { 0, 0, 0, 255 }, tid };
+        cui_sw_render(sw, &dd_tri, buf, 4, 4, 4 * 4, CUI_SW_RGBA);
+        tri_r[k] = buf[0];
+    }
+    CHECK(out_r[0] == out_r[1]);       /* border = 0 equals linear (1.0) */
+    CHECK(out_r[4] == out_r[1]);       /* NaN gamma safely falls back to linear */
+    CHECK(out_r[2] > out_r[1] + 25);   /* 0.58 boosts dark-bg edge coverage (~171 vs 128) */
+    CHECK(out_r[3] < out_r[1] - 3);    /* 1.08 trims light-bg edge coverage (~121 vs 128) */
+    for (int k = 0; k < 5; k++) CHECK(tri_r[k] == out_r[k]);
+    swi.texture_destroy(swi.user, tid);
+    cui_sw_destroy(sw);
+    cui_destroy(ui);
+}
+
 int main(void) {
     g_sw = cui_sw_create();
     test_color();
@@ -7840,6 +7955,7 @@ int main(void) {
     test_emoji();
     test_atlas_shrink();
     test_sw_incremental();
+    test_text_gamma_and_subpx();
     test_emoji_release();
     test_system_font_fallback();
     test_planning();

@@ -213,7 +213,7 @@ void cui_draw_image(cui_ctx *ui, cui_texture tex, cui_rect r, cui_rect uv, cui_c
 }
 
 void cui__draw_glyph_quad(cui_ctx *ui, float x0, float y0, float x1, float y1,
-                          float u0, float v0, float u1, float v1, cui_color c) {
+                          float u0, float v0, float u1, float v1, cui_color c, float gamma) {
     /* coordinates are already in pixels */
     cui_xform x = cui__xf(ui);
     if (!cui__xf_identity(x)) {
@@ -229,7 +229,7 @@ void cui__draw_glyph_quad(cui_ctx *ui, float x0, float y0, float x1, float y1,
     float uu[4] = { u0, u1, u1, u0 }, vv[4] = { v0, v0, v1, v1 };
     for (int i = 0; i < 4; i++) {
         v[i].x = px[i]; v[i].y = py[i]; v[i].u = uu[i]; v[i].v = vv[i];
-        v[i].mode = CUI_SHADE_TEXT; v[i].color = c;
+        v[i].border = gamma; v[i].mode = CUI_SHADE_TEXT; v[i].color = c;
     }
     uint32_t *ix = cui__idx(ui, 6);
     ix[0] = base; ix[1] = base + 1; ix[2] = base + 2; ix[3] = base; ix[4] = base + 2; ix[5] = base + 3;

@@ -165,7 +165,7 @@ static const char *cui__fs_src =
     "  int mode = int(v_params.y + 0.5);\n"
     "  vec4 c = v_color;\n"
     "  if (mode == 4) { frag = vec4(c.rgb * c.a, c.a); return; }\n"
-    "  if (mode == 0) { float a = c.a * texture(u_tex, v_uv).r; frag = vec4(c.rgb * a, a); return; }\n"
+    "  if (mode == 0) { float cov = texture(u_tex, v_uv).r; if (v_params.x > 0.0 && cov > 0.0) cov = pow(cov, v_params.x); float a = c.a * cov; frag = vec4(c.rgb * a, a); return; }\n"
     "  float d = sd_rrect(v_local, v_half, v_radii);\n"
     "  if (mode == 1) {\n"
     "    float outer = clamp(0.5 - d, 0.0, 1.0);\n"

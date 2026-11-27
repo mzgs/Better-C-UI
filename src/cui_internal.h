@@ -231,7 +231,7 @@ void cui__draw_reset(cui_ctx *ui);
 void cui__push_xform(cui_ctx *ui, float scale, float ox, float oy, float alpha, float tx, float ty);
 void cui__pop_xform(cui_ctx *ui);
 void cui__draw_glyph_quad(cui_ctx *ui, float x0, float y0, float x1, float y1,
-                          float u0, float v0, float u1, float v1, cui_color c);
+                          float u0, float v0, float u1, float v1, cui_color c, float gamma);
 void cui__draw_check(cui_ctx *ui, cui_rect r, float t, float thickness, cui_color c);
 void cui__draw_top_light(cui_ctx *ui, cui_rect r, cui_corners rad, float alpha);
 void cui__draw_sheen(cui_ctx *ui, cui_rect r, cui_corners rad, float k);
