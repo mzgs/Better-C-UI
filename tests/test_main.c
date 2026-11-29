@@ -511,6 +511,66 @@ static uint32_t frame_hash(cui_ctx *ui) {
     return h;
 }
 
+static void test_empty_input_caret_blink(void) {
+    printf("text input: empty caret visibility and blink on programmatic focus\n");
+    cui_ctx *ui = new_ctx();
+    edit_ctx e;
+    memset(&e, 0, sizeof e);
+    /* Advance to the off-half of the default 1.06s cycle before focusing. */
+    cui_begin_frame(ui, 0.65f); build_edit(ui, &e); cui_end_frame(ui);
+    run(ui, build_edit, &e, 1);
+
+    /* Programmatic focus resets blink phase and draws an unclipped column-0 caret. */
+    cui_set_focus(ui, e.id);
+    cui_begin_frame(ui, 0.01f); build_edit(ui, &e); cui_end_frame(ui);
+    CHECK(cui_wants_keyboard(ui));
+    CHECK(cui_next_wakeup(ui) > 0.0f && cui_next_wakeup(ui) <= 0.54f);
+    const cui_draw_data *dd_on = cui_get_draw_data(ui);
+    int w = dd_on->width_px, h = dd_on->height_px;
+    unsigned char *px_on = malloc((size_t)w * (size_t)h * 4);
+    unsigned char *px_off = malloc((size_t)w * (size_t)h * 4);
+    cui_sw_render(g_sw, dd_on, px_on, w, h, w * 4, CUI_SW_RGBA);
+    uint32_t h_gain = frame_hash(ui);
+
+    /* Stays solidly visible through the initial 0.5s hold window. */
+    cui_begin_frame(ui, 0.20f); build_edit(ui, &e); cui_end_frame(ui);
+    uint32_t h_hold = frame_hash(ui);
+    CHECK(h_gain == h_hold);
+
+    /* After 0.55s total, the caret blinks off and only the column-0 caret pixels change. */
+    cui_begin_frame(ui, 0.35f); build_edit(ui, &e); cui_end_frame(ui);
+    cui_sw_render(g_sw, cui_get_draw_data(ui), px_off, w, h, w * 4, CUI_SW_RGBA);
+    uint32_t h_off = frame_hash(ui);
+    CHECK(h_gain != h_off);
+
+    cui_rect area = rect_of(ui, e.id ^ 0xED17u);
+    int caret_px = 0, outside_px = 0;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            size_t o = ((size_t)y * (size_t)w + (size_t)x) * 4;
+            if (memcmp(px_on + o, px_off + o, 4) != 0) {
+                if (x >= (int)floorf(area.x) - 3 && x <= (int)ceilf(area.x) + 1 &&
+                    y >= (int)floorf(area.y) && y <= (int)ceilf(area.y + area.h)) {
+                    caret_px++;
+                } else {
+                    outside_px++;
+                }
+            }
+        }
+    }
+    CHECK(caret_px >= 8);
+    CHECK(outside_px == 0);
+
+    /* After a full 1.08s cycle, the caret blinks back on identically. */
+    cui_begin_frame(ui, 0.53f); build_edit(ui, &e); cui_end_frame(ui);
+    uint32_t h_on2 = frame_hash(ui);
+    CHECK(h_on2 == h_gain);
+
+    free(px_on);
+    free(px_off);
+    cui_destroy(ui);
+}
+
 typedef struct { cui_button_opts opts; cui_id custom, other, icon; int clicks, icon_clicks; } button_style_ctx;
 static void build_button_style(cui_ctx *ui, void *u) {
     button_style_ctx *b = u;
@@ -7974,6 +8034,7 @@ int main(void) {
     test_keyboard_nav();
     test_toggles_and_slider();
     test_text_input();
+    test_empty_input_caret_blink();
     test_textarea_and_clear();
     test_more_actions();
     test_more_inputs();

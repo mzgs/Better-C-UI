@@ -75,6 +75,9 @@ static void cui__paint_edit(cui_ctx *ui, cui_node *n, void *data) {
         ui->text_unshaped = true;
     }
     ui->text_unshaped = true;   /* the text being edited: caret positions follow the glyphs one by one */
+    bool draw_caret = false;
+    cui_rect caret_rect = { 0, 0, 0, 0 };
+    float caret_alpha = 0.0f;
     if (!p->multiline) {
         float y = r.y + (r.h - fh) * 0.5f;
         float x = r.x - p->scroll_x;
@@ -94,12 +97,12 @@ static void cui__paint_edit(cui_ctx *ui, cui_node *n, void *data) {
         cui__draw_text_line(ui, p->font, p->size, x, y, p->text, shown, shown_len, false);
         if (p->focused && s1 == s0) {
             float blink = 0.5f + 0.5f * cosf((float)p->caret_phase * 2.0f * CUI_PI / 1.06f);
-            float a = blink > 0.35f ? 1.0f : 0.0f;
-            if (p->caret_phase < 0.5) a = 1;
+            float a = (blink > 0.35f || p->caret_phase < 0.5) ? 1.0f : 0.0f;
             float cx = x + cui__x_at(ui, p, p->buf, p->len, p->cursor);
             if (p->cursor == 0) cx -= 1.0f;   /* stand clear of the first glyph or the placeholder */
-            cui_rect cr = { roundf(cx * ui->scale) / ui->scale - 0.5f, r.y + (r.h - fh) * 0.5f, 1.5f, fh };
-            cui_draw_rect(ui, cr, CUI_CORNERS(0.75f), cui_alpha(p->caret, a));
+            caret_rect = (cui_rect){ roundf(cx * ui->scale) / ui->scale - 0.5f, r.y + (r.h - fh) * 0.5f, 1.5f, fh };
+            caret_alpha = a;
+            draw_caret = true;
         }
     } else {
         float y0 = r.y - p->scroll_y;
@@ -128,13 +131,20 @@ static void cui__paint_edit(cui_ctx *ui, cui_node *n, void *data) {
                     float blink = 0.5f + 0.5f * cosf((float)p->caret_phase * 2.0f * CUI_PI / 1.06f);
                     float a = (blink > 0.35f || p->caret_phase < 0.5) ? 1.0f : 0.0f;
                     float cx = r.x + cui__text_width(ui, p->font, p->size, line, p->cursor - L->start, false);
-                    cui_rect cr = { roundf(cx * ui->scale) / ui->scale - 0.5f, ty, 1.5f, fh };
-                    cui_draw_rect(ui, cr, CUI_CORNERS(0.75f), cui_alpha(p->caret, a));
+                    caret_rect = (cui_rect){ roundf(cx * ui->scale) / ui->scale - 0.5f, ty, 1.5f, fh };
+                    caret_alpha = a;
+                    draw_caret = true;
                 }
             }
         }
     }
     cui_pop_clip(ui);
+    if (draw_caret && caret_alpha > 0.0f) {
+        /* Caret at column 0 sits slightly left of r.x to clear the first glyph or placeholder. */
+        cui_push_clip(ui, (cui_rect){ r.x - 2.0f, r.y, r.w + 4.0f, r.h });
+        cui_draw_rect(ui, caret_rect, CUI_CORNERS(0.75f), cui_alpha(p->caret, caret_alpha));
+        cui_pop_clip(ui);
+    }
     ui->text_unshaped = unshaped;
 }
 
@@ -737,7 +747,10 @@ static cui__edit_result cui__edit_logic(cui_ctx *ui, cui_id id, cui_edit_state *
     if (e->cursor > len) e->cursor = len;
     if (e->anchor > len) e->anchor = len;
     bool focused = ui->focus == id;
-    if (focused && !e->had_focus) res.gained = true;
+    if (focused && !e->had_focus) {
+        res.gained = true;
+        ui->caret_time = ui->time;
+    }
     if (!focused && e->had_focus) res.blurred = true;
     e->had_focus = focused;
     if (!focused) {
