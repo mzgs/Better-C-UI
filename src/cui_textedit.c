@@ -260,7 +260,7 @@ cui__selection *cui__selection_begin(cui_ctx *ui, cui_id id, const char *source,
     if (s->dragging && !s->pending_link && ui->active == id && ui->mdown[0] && !ui->mpressed[0] && ui->click_count < 2)
         s->cursor = cui__selection_hit(s, ui->mx, ui->my);
     if (!ui->mdown[0]) s->dragging = s->pending_link = false;
-    if (r.hovered) cui__set_cursor(ui, CUI_CURSOR_TEXT);
+    if (r.hovered || (s->dragging && !s->pending_link && ui->active == id)) cui__set_cursor(ui, CUI_CURSOR_TEXT);
     bool covered = false;
     int z = 0;
     for (int k = 0; k < ui->popup_count; k++) if (ui->popups[k].id == ui->current_layer) z = ui->popups[k].z;
@@ -269,6 +269,8 @@ cui__selection *cui__selection_begin(cui_ctx *ui, cui_id id, const char *source,
     s->len = s->count = 0;
     return s;
 }
+
+cui_id cui__selection_id(const cui__selection *s) { return s ? s->id : 0; }
 
 int cui__selection_append(cui_ctx *ui, cui__selection *s, const char *text, int len) {
     if (!s) return 0;

@@ -727,6 +727,7 @@ cui_color cui__shade(cui_color c, float L, float chroma_mul);
 /* Display selection (cui_textedit.c): text and Markdown share input and glyph hit maps. */
 typedef struct cui__selection cui__selection;
 cui__selection *cui__selection_begin(cui_ctx *ui, cui_id id, const char *source, int len);
+cui_id cui__selection_id(const cui__selection *s);
 int cui__selection_append(cui_ctx *ui, cui__selection *s, const char *text, int len);
 void cui__selection_line(cui_ctx *ui, cui__selection *s, int offset, cui_font font, float size,
                          const char *text, int len, cui_rect r, bool tabular, cui_id link);

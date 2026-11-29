@@ -1403,6 +1403,7 @@ cui_markdown_result cui_markdown_ex(cui_ctx *ui, const char *id_str, const char 
     cui_node *rn = &ui->nodes[root];
     if (c.fit) { rn->w = CUI_FIT; rn->self_align = CUI__ALIGN_NOSTRETCH; }
     else rn->w = o->width.kind != CUI_SIZE_FIT ? o->width : CUI_FILL;
+    if (c.selection && !cui_is_disabled(ui)) cui__mark_interactive(ui, root, CUI_IF_FOCUSABLE);
     md_root_paint *rp = cui__frame_alloc(ui, sizeof *rp);
     rp->w = W; rp->selectable = c.selection != NULL;
     rn->paint = md_paint_root;

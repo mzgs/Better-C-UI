@@ -426,8 +426,17 @@ bool cui_table_row(cui_ctx *ui, bool selected) {
     }
     int ri = t->row_index++;
     cui_id rid = cui__hash(&ri, sizeof ri, t->id ^ 0x20Bu);
-    cui_interact r = cui__interact(ui, rid, t->selectable ? CUI_IF_FOCUSABLE : 0);
-    float hv_v = cui__hover_fade(ui, rid, r.hovered, CUI__T_HIGHLIGHT), *hv = &hv_v;
+    bool interactive = t->selectable || !ui->building.selection;
+    cui_interact r;
+    memset(&r, 0, sizeof r);
+    bool hovered = false;
+    if (interactive) {
+        r = cui__interact(ui, rid, t->selectable ? CUI_IF_FOCUSABLE : 0);
+        hovered = r.hovered;
+    } else if (ui->hot == cui__selection_id(ui->building.selection) && !ui->active) {
+        hovered = cui__rect_contains(cui__prev_rect(ui, rid), ui->mx, ui->my);
+    }
+    float hv_v = cui__hover_fade(ui, rid, hovered, CUI__T_HIGHLIGHT), *hv = &hv_v;
     int row = cui__node_new(ui, rid);
     cui_node *n = &ui->nodes[row];
     n->dir = CUI_ROW; n->align = CUI_ALIGN_CENTER;
@@ -439,7 +448,7 @@ bool cui_table_row(cui_ctx *ui, bool selected) {
     if (selected) bg = CUI_C(ui, ACCENT_SUBTLE);
     else bg = cui_mix(bg, CUI_C(ui, HOVER), *hv);
     n->bg = bg;
-    cui__mark_interactive(ui, row, t->selectable ? CUI_IF_FOCUSABLE : 0);
+    if (interactive) cui__mark_interactive(ui, row, t->selectable ? CUI_IF_FOCUSABLE : 0);
     if (r.hovered && t->selectable) cui__set_cursor(ui, CUI_CURSOR_HAND);
     cui__open(ui, row);
     t->in_row = true;
