@@ -178,8 +178,12 @@ int cui__utf8_next(const char *s, int len, int pos) {
 
 int cui__display_len(const char *label) {
     if (!label) return 0;
-    const char *p = strstr(label, "##");
-    return p ? (int)(p - label) : (int)strlen(label);
+    const char *p = label;
+    while (*p) {
+        if (p[0] == '#' && p[1] == '#') return (int)(p - label);
+        p++;
+    }
+    return (int)(p - label);
 }
 
 bool cui__contains_ci(const char *hay, const char *needle) {
@@ -447,8 +451,19 @@ static void cui__state_gc(cui_ctx *ui) {
 static cui_id cui__seed(cui_ctx *ui) { return ui->id_depth ? ui->id_stack[ui->id_depth - 1] : 0x9E3779B9u; }
 
 cui_id cui_make_id(cui_ctx *ui, const char *str) {
-    const char *keep = str ? strstr(str, "###") : NULL;   /* "Label###id": the id ignores the visible part */
-    return cui__hash_str(keep ? keep : str, cui__seed(ui));
+    cui_id seed = cui__seed(ui);
+    if (!str) return cui__hash_str(NULL, seed);
+    uint32_t h = 2166136261u ^ seed;
+    for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
+        if (p[0] == '#' && p[1] == '#' && p[2] == '#') {
+            /* "Label###id": restart the hash from "###" so the id ignores the visible part. */
+            return cui__hash_str((const char *)p, seed);
+        }
+        h ^= *p;
+        h *= 16777619u;
+    }
+    h ^= h >> 16; h *= 0x7feb352d; h ^= h >> 15; h *= 0x846ca68b; h ^= h >> 16;
+    return h ? h : 1u;
 }
 
 void cui_push_id(cui_ctx *ui, const char *str) {

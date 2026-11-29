@@ -80,6 +80,7 @@ typedef struct {
     void (CUI_GLAPI *DeleteBuffers)(GLsizei_, const GLuint_ *);
     void (CUI_GLAPI *BindBuffer)(GLenum_, GLuint_);
     void (CUI_GLAPI *BufferData)(GLenum_, GLsizeiptr_, const void *, GLenum_);
+    void (CUI_GLAPI *BufferSubData)(GLenum_, GLsizeiptr_, GLsizeiptr_, const void *);
     void (CUI_GLAPI *GenVertexArrays)(GLsizei_, GLuint_ *);
     void (CUI_GLAPI *DeleteVertexArrays)(GLsizei_, const GLuint_ *);
     void (CUI_GLAPI *BindVertexArray)(GLuint_);
@@ -109,6 +110,7 @@ typedef struct {
 struct cui_gl_renderer {
     cui__gl_fns gl;
     GLuint_ program, vao, vbo, ebo;
+    size_t vbo_cap, ebo_cap;
     GLint_ u_viewport, u_tex;
     bool es;
     bool software;   /* the driver draws on the CPU (llvmpipe, SwiftShader, ...) */
@@ -216,6 +218,7 @@ cui_gl_renderer *cui_gl_create(cui_gl_loader loader) {
     CUI__LOAD(TexImage2D); CUI__LOAD(TexSubImage2D); CUI__LOAD(PixelStorei); CUI__LOAD(ActiveTexture);
     CUI__LOAD(DrawElements); CUI__LOAD(GetString); CUI__LOAD(GenBuffers); CUI__LOAD(DeleteBuffers);
     CUI__LOAD(BindBuffer); CUI__LOAD(BufferData); CUI__LOAD(GenVertexArrays); CUI__LOAD(DeleteVertexArrays);
+    *(void **)(&r->gl.BufferSubData) = loader("glBufferSubData");
     CUI__LOAD(BindVertexArray); CUI__LOAD(EnableVertexAttribArray); CUI__LOAD(VertexAttribPointer);
     CUI__LOAD(CreateShader); CUI__LOAD(ShaderSource); CUI__LOAD(CompileShader); CUI__LOAD(GetShaderiv);
     CUI__LOAD(GetShaderInfoLog); CUI__LOAD(DeleteShader); CUI__LOAD(CreateProgram); CUI__LOAD(AttachShader);
@@ -406,18 +409,45 @@ void cui_gl_render(cui_gl_renderer *r, const cui_draw_data *dd, bool clear) {
     r->gl.Uniform1i(r->u_tex, 0);
     r->gl.ActiveTexture(GL_TEXTURE0_);
     r->gl.BindVertexArray(r->vao);
+    size_t vbytes = sizeof(cui_vertex) * (size_t)dd->vertex_count;
+    size_t ibytes = sizeof(uint32_t) * (size_t)dd->index_count;
     r->gl.BindBuffer(GL_ARRAY_BUFFER_, r->vbo);
-    r->gl.BufferData(GL_ARRAY_BUFFER_, (GLsizeiptr_)(sizeof(cui_vertex) * (size_t)dd->vertex_count), dd->vertices, GL_STREAM_DRAW_);
+    if (r->gl.BufferSubData) {
+        if (vbytes > r->vbo_cap) {
+            size_t cap = r->vbo_cap ? r->vbo_cap : 65536;
+            while (cap < vbytes) cap *= 2;
+            r->vbo_cap = cap;
+        }
+        r->gl.BufferData(GL_ARRAY_BUFFER_, (GLsizeiptr_)r->vbo_cap, NULL, GL_STREAM_DRAW_);
+        r->gl.BufferSubData(GL_ARRAY_BUFFER_, 0, (GLsizeiptr_)vbytes, dd->vertices);
+    } else {
+        r->gl.BufferData(GL_ARRAY_BUFFER_, (GLsizeiptr_)vbytes, dd->vertices, GL_STREAM_DRAW_);
+    }
     r->gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER_, r->ebo);
-    r->gl.BufferData(GL_ELEMENT_ARRAY_BUFFER_, (GLsizeiptr_)(sizeof(uint32_t) * (size_t)dd->index_count), dd->indices, GL_STREAM_DRAW_);
+    if (r->gl.BufferSubData) {
+        if (ibytes > r->ebo_cap) {
+            size_t cap = r->ebo_cap ? r->ebo_cap : 16384;
+            while (cap < ibytes) cap *= 2;
+            r->ebo_cap = cap;
+        }
+        r->gl.BufferData(GL_ELEMENT_ARRAY_BUFFER_, (GLsizeiptr_)r->ebo_cap, NULL, GL_STREAM_DRAW_);
+        r->gl.BufferSubData(GL_ELEMENT_ARRAY_BUFFER_, 0, (GLsizeiptr_)ibytes, dd->indices);
+    } else {
+        r->gl.BufferData(GL_ELEMENT_ARRAY_BUFFER_, (GLsizeiptr_)ibytes, dd->indices, GL_STREAM_DRAW_);
+    }
     GLuint_ bound = (GLuint_)-1;
+    int sx0 = -1, sy0 = -1, sw = -1, sh = -1;
     for (int i = 0; i < dd->command_count; i++) {
         const cui_draw_cmd *c = &dd->commands[i];
         if (!c->index_count) continue;
         int x0 = (int)floorf(c->clip.x), y0 = (int)floorf(c->clip.y);
         int x1 = (int)ceilf(c->clip.x + c->clip.w), y1 = (int)ceilf(c->clip.y + c->clip.h);
         if (x1 <= x0 || y1 <= y0) continue;
-        r->gl.Scissor(x0, H - y1, x1 - x0, y1 - y0);
+        int cy = H - y1, cw = x1 - x0, ch = y1 - y0;
+        if (x0 != sx0 || cy != sy0 || cw != sw || ch != sh) {
+            r->gl.Scissor(x0, cy, cw, ch);
+            sx0 = x0; sy0 = cy; sw = cw; sh = ch;
+        }
         cui_texture t = c->texture ? c->texture : dd->font_atlas;
         GLuint_ tid = (t && t <= (cui_texture)r->tex_count) ? r->tex[(size_t)(t - 1)].id : 0;
         if (tid != bound) { r->gl.BindTexture(GL_TEXTURE_2D_, tid); bound = tid; }

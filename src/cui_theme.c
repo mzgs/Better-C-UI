@@ -74,20 +74,38 @@ cui_color cui_oklch(float l, float c, float h, float alpha) {
     return cui__from_oklab(o, alpha);
 }
 
+typedef struct {
+    uint32_t a, b, t;
+    cui_color out;
+    bool valid;
+} cui__mix_cache_entry;
+
+static cui__mix_cache_entry cui__mix_cache[32];
+
 cui_color cui_mix(cui_color a, cui_color b, float t) {
     t = cui__clampf(t, 0, 1);
     if (t <= 0) return a;
     if (t >= 1) return b;
+    uint32_t ka, kb, kt;
+    memcpy(&ka, &a, 4); memcpy(&kb, &b, 4); memcpy(&kt, &t, 4);
+    uint32_t slot = ((ka * 2654435761u) ^ (kb * 2246822519u) ^ kt) & 31u;
+    cui__mix_cache_entry *ce = &cui__mix_cache[slot];
+    if (ce->valid && ce->a == ka && ce->b == kb && ce->t == kt) return ce->out;
     float aa = a.a / 255.0f, ba = b.a / 255.0f;
     cui__lab la = cui__to_oklab(a), lb = cui__to_oklab(b);
     float alpha = aa + (ba - aa) * t;
     cui__lab o;
-    if (alpha <= 0.0001f) return cui__rgba(0, 0, 0, 0);
-    /* premultiplied interpolation, like CSS color-mix */
-    o.L = (la.L * aa * (1 - t) + lb.L * ba * t) / alpha;
-    o.a = (la.a * aa * (1 - t) + lb.a * ba * t) / alpha;
-    o.b = (la.b * aa * (1 - t) + lb.b * ba * t) / alpha;
-    return cui__from_oklab(o, alpha);
+    cui_color res;
+    if (alpha <= 0.0001f) res = cui__rgba(0, 0, 0, 0);
+    else {
+        /* premultiplied interpolation, like CSS color-mix */
+        o.L = (la.L * aa * (1 - t) + lb.L * ba * t) / alpha;
+        o.a = (la.a * aa * (1 - t) + lb.a * ba * t) / alpha;
+        o.b = (la.b * aa * (1 - t) + lb.b * ba * t) / alpha;
+        res = cui__from_oklab(o, alpha);
+    }
+    ce->a = ka; ce->b = kb; ce->t = kt; ce->out = res; ce->valid = true;
+    return res;
 }
 
 static float cui__rel_lum(cui_color c) {

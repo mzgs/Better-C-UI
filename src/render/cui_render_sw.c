@@ -27,6 +27,23 @@ typedef struct cui__sw_tex {
 
 #define CUI__SW_TILE 64
 
+typedef struct cui__sw_job cui__sw_job;
+typedef struct {
+    cui_sw_renderer *r;
+    int idx;
+    uint64_t start_gen;
+} cui__sw_worker_arg;
+
+struct cui__sw_job {
+    const cui_draw_data *dd;
+    cui_sw_renderer *r;
+    uint8_t *pixels;
+    int stride;
+    cui_sw_format fmt;
+    int x0, y0, x1, y1;   /* the part this job paints */
+    uint32_t clear_px;
+};
+
 struct cui_sw_renderer {
     cui__sw_tex *tex;
     int tex_count, tex_cap;
@@ -41,6 +58,26 @@ struct cui_sw_renderer {
      * (new glyphs go to unused parts, so text already on screen stays put) */
     struct { cui_texture t; int x0, y0, x1, y1; } changed[32];
     int nchanged; bool changed_overflow;
+    /* persistent worker pool (lazily initialized on first multi-threaded paint) */
+    cui__sw_job pool_jobs[32];
+    cui__sw_worker_arg pool_args[32];
+    int pool_workers;
+    int pool_active;
+    int pool_done;
+    uint64_t pool_gen;
+    bool pool_stop;
+    bool pool_init;
+#if defined(_WIN32)
+    CRITICAL_SECTION pool_mu;
+    CONDITION_VARIABLE pool_cv_start;
+    CONDITION_VARIABLE pool_cv_done;
+    HANDLE pool_th[32];
+#else
+    pthread_mutex_t pool_mu;
+    pthread_cond_t pool_cv_start;
+    pthread_cond_t pool_cv_done;
+    pthread_t pool_th[32];
+#endif
 };
 
 static void cui__sw_note_change(cui_sw_renderer *r, cui_texture t, int x0, int y0, int x1, int y1) {
@@ -137,8 +174,11 @@ cui_sw_renderer *cui_sw_create(void) {
     return r;
 }
 
+static void cui__sw_pool_destroy(cui_sw_renderer *r);
+
 void cui_sw_destroy(cui_sw_renderer *r) {
     if (!r) return;
+    cui__sw_pool_destroy(r);
     for (int i = 0; i < r->tex_count; i++) free(r->tex[i].data);
     free(r->tex);
     free(r->tiles);
@@ -278,14 +318,14 @@ static cui__px cui__sample_rgba(const cui__sw_tex *t, float u, float v) {
     return o;
 }
 
-typedef struct {
-    const cui_draw_data *dd;
-    cui_sw_renderer *r;
-    uint8_t *pixels;
-    int stride;
-    cui_sw_format fmt;
-    int x0, y0, x1, y1;   /* the part this job paints */
-} cui__sw_job;
+static inline void cui__sw_fill4(uint8_t *p, int n, uint32_t px) {
+    if (((uintptr_t)p & 3) == 0) {
+        uint32_t *q = (uint32_t *)p;
+        for (int k = 0; k < n; k++) q[k] = px;
+    } else {
+        for (int k = 0; k < n; k++) memcpy(p + (size_t)k * 4, &px, 4);
+    }
+}
 
 static inline uint8_t cui__blend_ch(float s, uint8_t d, float ia) {
     return (uint8_t)(cui__sat(s + (d / 255.0f) * ia) * 255.0f + 0.5f);
@@ -528,20 +568,29 @@ static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const
                 /* a rounded rectangle: inside its border; a shadow: four blur widths inside the
                  * shape, where erf is exactly -1 in float and the shadow is the plain color */
                 float inset = mode == CUI_SHADE_SHADOW ? 4.0f * 1.41421356f * (bw > 0.01f ? bw : 0.01f) : bw + 0.5f;
-#define CUI__DEEP(xx) (fabsf(v0->lx + (((float)(xx) + 0.5f) - qx0)) <= hw - inset - rmax && ay <= hh - inset) || \
-                      (fabsf(v0->lx + (((float)(xx) + 0.5f) - qx0)) <= hw - inset && ay <= hh - inset - rmax)
                 if (ay <= hh - inset) {
-                    int a = x0, b = x1;
-                    while (a < x1 && !(CUI__DEEP(a))) a++;
-                    while (b > a && !(CUI__DEEP(b - 1))) b--;
-                    if (a < b) { sx0 = a; sx1 = b; }
+                    float limit = (ay <= hh - inset - rmax) ? (hw - inset) : (hw - inset - rmax);
+                    if (limit >= 0.0f) {
+                        float off = v0->lx + 0.5f - qx0;
+                        int a = (int)ceilf(-limit - off);
+                        int b = (int)floorf(limit - off) + 1;
+                        if (a < x0) a = x0;
+                        if (b > x1) b = x1;
+                        /* verify endpoints against the exact same float test as the edge loop */
+                        while (a < b && fabsf(v0->lx + (((float)a + 0.5f) - qx0)) > limit) a++;
+                        while (a > x0 && fabsf(v0->lx + (((float)(a - 1) + 0.5f) - qx0)) <= limit) a--;
+                        while (b > a && fabsf(v0->lx + (((float)(b - 1) + 0.5f) - qx0)) > limit) b--;
+                        while (b < x1 && fabsf(v0->lx + (((float)b + 0.5f) - qx0)) <= limit) b++;
+                        if (a < b) { sx0 = a; sx1 = b; }
+                    }
                 }
-#undef CUI__DEEP
             }
             if (sx0 < sx1) {
                 uint8_t *p = row + (size_t)sx0 * 4;
                 int n = sx1 - sx0;
-                if (ca >= 0.999f && mode != CUI_SHADE_SHADOW) for (int k = 0; k < n; k++) memcpy(p + (size_t)k * 4, opaque, 4);   /* any alignment */
+                uint32_t opx;
+                memcpy(&opx, opaque, 4);
+                if (ca >= 0.999f && mode != CUI_SHADE_SHADOW) cui__sw_fill4(p, n, opx);
                 else if (ca > 0.0005f) cui__blend_run(p, n, (cui__px){ cr * ca, cg * ca, cb * ca, ca }, bgra, &lut);
             }
         }
@@ -594,6 +643,14 @@ static bool cui__raster_quad(const cui__sw_job *job, const cui_vertex *v0, const
 static void cui__sw_run(cui__sw_job *job) {
     const cui_draw_data *dd = job->dd;
     cui_sw_renderer *r = job->r;
+    /* Clear this band inside the worker so multi-threaded clears run in parallel and warm L1/L2. */
+    int bw = job->x1 - job->x0;
+    if (bw > 0) {
+        for (int y = job->y0; y < job->y1; y++) {
+            uint8_t *row = job->pixels + (size_t)y * (size_t)job->stride + (size_t)job->x0 * 4;
+            cui__sw_fill4(row, bw, job->clear_px);
+        }
+    }
     cui__sw_gamma_lut glut;
     glut.gamma = -1.0f;
     for (int ci = 0; ci < dd->command_count; ci++) {
@@ -617,45 +674,156 @@ static void cui__sw_run(cui__sw_job *job) {
 }
 
 #if defined(_WIN32)
-static DWORD WINAPI cui__sw_thread(LPVOID p) { cui__sw_run(p); return 0; }
+static DWORD WINAPI cui__sw_pool_worker(LPVOID argp) {
+    cui__sw_worker_arg *a = (cui__sw_worker_arg *)argp;
+    cui_sw_renderer *r = a->r;
+    int idx = a->idx;
+    uint64_t seen = a->start_gen;
+    for (;;) {
+        EnterCriticalSection(&r->pool_mu);
+        while (r->pool_gen == seen && !r->pool_stop) SleepConditionVariableCS(&r->pool_cv_start, &r->pool_mu, INFINITE);
+        if (r->pool_stop) { LeaveCriticalSection(&r->pool_mu); break; }
+        seen = r->pool_gen;
+        bool run = idx < r->pool_active;
+        LeaveCriticalSection(&r->pool_mu);
+        if (run) {
+            cui__sw_run(&r->pool_jobs[idx]);
+            EnterCriticalSection(&r->pool_mu);
+            if (++r->pool_done == r->pool_active - 1) WakeConditionVariable(&r->pool_cv_done);
+            LeaveCriticalSection(&r->pool_mu);
+        }
+    }
+    return 0;
+}
 #else
-static void *cui__sw_thread(void *p) { cui__sw_run(p); return NULL; }
+static void *cui__sw_pool_worker(void *argp) {
+    cui__sw_worker_arg *a = (cui__sw_worker_arg *)argp;
+    cui_sw_renderer *r = a->r;
+    int idx = a->idx;
+    uint64_t seen = a->start_gen;
+    for (;;) {
+        pthread_mutex_lock(&r->pool_mu);
+        while (r->pool_gen == seen && !r->pool_stop) pthread_cond_wait(&r->pool_cv_start, &r->pool_mu);
+        if (r->pool_stop) { pthread_mutex_unlock(&r->pool_mu); break; }
+        seen = r->pool_gen;
+        bool run = idx < r->pool_active;
+        pthread_mutex_unlock(&r->pool_mu);
+        if (run) {
+            cui__sw_run(&r->pool_jobs[idx]);
+            pthread_mutex_lock(&r->pool_mu);
+            if (++r->pool_done == r->pool_active - 1) pthread_cond_signal(&r->pool_cv_done);
+            pthread_mutex_unlock(&r->pool_mu);
+        }
+    }
+    return NULL;
+}
 #endif
 
-/* paints one rectangle of the frame, split in bands over the threads */
+static void cui__sw_pool_ensure(cui_sw_renderer *r, int want_workers) {
+    if (want_workers > 31) want_workers = 31;
+    if (r->pool_workers >= want_workers) return;
+    if (!r->pool_init) {
+#if defined(_WIN32)
+        InitializeCriticalSection(&r->pool_mu);
+        InitializeConditionVariable(&r->pool_cv_start);
+        InitializeConditionVariable(&r->pool_cv_done);
+#else
+        pthread_mutex_init(&r->pool_mu, NULL);
+        pthread_cond_init(&r->pool_cv_start, NULL);
+        pthread_cond_init(&r->pool_cv_done, NULL);
+#endif
+        r->pool_init = true;
+    }
+    for (int t = r->pool_workers + 1; t <= want_workers; t++) {
+        r->pool_args[t].r = r;
+        r->pool_args[t].idx = t;
+        r->pool_args[t].start_gen = r->pool_gen;
+#if defined(_WIN32)
+        HANDLE h = CreateThread(NULL, 0, cui__sw_pool_worker, &r->pool_args[t], 0, NULL);
+        if (!h) break;
+        r->pool_th[t] = h;
+#else
+        if (pthread_create(&r->pool_th[t], NULL, cui__sw_pool_worker, &r->pool_args[t]) != 0) break;
+#endif
+        r->pool_workers = t;
+    }
+}
+
+static void cui__sw_pool_destroy(cui_sw_renderer *r) {
+    if (!r->pool_init) return;
+#if defined(_WIN32)
+    EnterCriticalSection(&r->pool_mu);
+    r->pool_stop = true;
+    WakeAllConditionVariable(&r->pool_cv_start);
+    LeaveCriticalSection(&r->pool_mu);
+    for (int t = 1; t <= r->pool_workers; t++) {
+        WaitForSingleObject(r->pool_th[t], INFINITE);
+        CloseHandle(r->pool_th[t]);
+    }
+    DeleteCriticalSection(&r->pool_mu);
+#else
+    pthread_mutex_lock(&r->pool_mu);
+    r->pool_stop = true;
+    pthread_cond_broadcast(&r->pool_cv_start);
+    pthread_mutex_unlock(&r->pool_mu);
+    for (int t = 1; t <= r->pool_workers; t++) pthread_join(r->pool_th[t], NULL);
+    pthread_cond_destroy(&r->pool_cv_start);
+    pthread_cond_destroy(&r->pool_cv_done);
+    pthread_mutex_destroy(&r->pool_mu);
+#endif
+    r->pool_workers = 0;
+    r->pool_init = false;
+}
+
+/* paints one rectangle of the frame, split in bands over the persistent worker pool */
 static void cui__sw_paint_rect(cui_sw_renderer *r, const cui_draw_data *dd, void *pixels, int width, int height, int stride, cui_sw_format fmt,
                                int x0, int y0, int x1, int y1) {
+    (void)width; (void)height;
     cui_color cc = dd->clear_color;
     uint8_t c4[4] = { cc.r, cc.g, cc.b, 255 };
     if (fmt == CUI_SW_BGRA) { c4[0] = cc.b; c4[2] = cc.r; }
-    for (int y = y0; y < y1; y++) {
-        uint8_t *row = (uint8_t *)pixels + (size_t)y * (size_t)stride + (size_t)x0 * 4;
-        for (int x = 0, n = x1 - x0; x < n; x++) memcpy(row + (size_t)x * 4, c4, 4);
-    }
+    uint32_t clear_px;
+    memcpy(&clear_px, c4, 4);
     int h = y1 - y0;
     int threads = r->threads;
     if (h < 64 || (size_t)(x1 - x0) * (size_t)h < 200000) threads = 1;
     if (threads > h / 16) threads = CUI_MAX(1, h / 16);
-    cui__sw_job jobs[32];
+    if (threads > 1) {
+        cui__sw_pool_ensure(r, threads - 1);
+        if (threads > r->pool_workers + 1) threads = r->pool_workers + 1;
+    }
     int band = (h + threads - 1) / threads;
     for (int t = 0; t < threads; t++) {
-        jobs[t].dd = dd; jobs[t].r = r; jobs[t].pixels = pixels;
-        jobs[t].stride = stride; jobs[t].fmt = fmt;
-        jobs[t].x0 = x0; jobs[t].x1 = x1;
-        jobs[t].y0 = y0 + t * band; jobs[t].y1 = CUI_MIN(y1, y0 + (t + 1) * band);
+        cui__sw_job *j = &r->pool_jobs[t];
+        j->dd = dd; j->r = r; j->pixels = pixels;
+        j->stride = stride; j->fmt = fmt;
+        j->x0 = x0; j->x1 = x1;
+        j->y0 = y0 + t * band; j->y1 = CUI_MIN(y1, y0 + (t + 1) * band);
+        j->clear_px = clear_px;
     }
-    if (threads == 1) { cui__sw_run(&jobs[0]); return; }
+    if (threads == 1) { cui__sw_run(&r->pool_jobs[0]); return; }
 #if defined(_WIN32)
-    HANDLE hs[32];
-    for (int t = 1; t < threads; t++) hs[t] = CreateThread(NULL, 0, cui__sw_thread, &jobs[t], 0, NULL);
-    cui__sw_run(&jobs[0]);
-    for (int t = 1; t < threads; t++) if (hs[t]) { WaitForSingleObject(hs[t], INFINITE); CloseHandle(hs[t]); } else cui__sw_run(&jobs[t]);
+    EnterCriticalSection(&r->pool_mu);
+    r->pool_active = threads;
+    r->pool_done = 0;
+    r->pool_gen++;
+    WakeAllConditionVariable(&r->pool_cv_start);
+    LeaveCriticalSection(&r->pool_mu);
+    cui__sw_run(&r->pool_jobs[0]);
+    EnterCriticalSection(&r->pool_mu);
+    while (r->pool_done < threads - 1) SleepConditionVariableCS(&r->pool_cv_done, &r->pool_mu, INFINITE);
+    LeaveCriticalSection(&r->pool_mu);
 #else
-    pthread_t th[32];
-    bool ok[32];
-    for (int t = 1; t < threads; t++) ok[t] = pthread_create(&th[t], NULL, cui__sw_thread, &jobs[t]) == 0;
-    cui__sw_run(&jobs[0]);
-    for (int t = 1; t < threads; t++) { if (ok[t]) pthread_join(th[t], NULL); else cui__sw_run(&jobs[t]); }
+    pthread_mutex_lock(&r->pool_mu);
+    r->pool_active = threads;
+    r->pool_done = 0;
+    r->pool_gen++;
+    pthread_cond_broadcast(&r->pool_cv_start);
+    pthread_mutex_unlock(&r->pool_mu);
+    cui__sw_run(&r->pool_jobs[0]);
+    pthread_mutex_lock(&r->pool_mu);
+    while (r->pool_done < threads - 1) pthread_cond_wait(&r->pool_cv_done, &r->pool_mu);
+    pthread_mutex_unlock(&r->pool_mu);
 #endif
 }
 

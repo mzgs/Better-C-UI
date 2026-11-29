@@ -297,6 +297,7 @@ static void cui__measure_w(cui_ctx *ui, int i, bool inherited_rtl, bool do_dir) 
 #endif
         bool tab = (n->flags & CUI_NF_TABULAR) != 0;
         pref = cui__text_width(ui, n->font, n->font_size, n->text, n->text_len, tab);
+        n->content_w = pref;
         if (n->flags & CUI_NF_WRAP) {
             bool has_break = false;
             for (int k = 0; k < n->text_len; k++) {
@@ -554,9 +555,8 @@ static void cui__measure_h(cui_ctx *ui, int i) {
         ui->text_direction = n->rtl ? CUI_DIRECTION_RTL : CUI_DIRECTION_LTR;
 #endif
         if (n->flags & CUI_NF_WRAP) {
-            bool single_ok = n->w.kind != CUI_SIZE_FIXED && n->pref_hint == 0 && n->min_w == 0 &&
-                             n->text_align == CUI_TEXT_START && !(n->flags & CUI_NF_TABULAR) &&
-                             n->pref_w <= n->rect.w + 0.01f &&
+            bool single_ok = (n->text_align == CUI_TEXT_START || !(n->flags & CUI_NF_TABULAR)) &&
+                             n->content_w <= n->rect.w + 0.01f &&
                              (n->text_len == 0 || (n->text[n->text_len - 1] != ' ' && n->text[n->text_len - 1] != '\t'))
 #ifdef CUI_TEXT_SHAPING
                              && !ui->text_paragraph
@@ -573,7 +573,7 @@ static void cui__measure_h(cui_ctx *ui, int i) {
                 n->lines = cui__frame_alloc(ui, sizeof(cui_text_layout_line));
                 n->lines[0].start = 0;
                 n->lines[0].end = n->text_len;
-                n->lines[0].width = n->pref_w;
+                n->lines[0].width = n->content_w;
             } else {
                 cui_text_layout_line wrap_buf[32];
                 lines = cui__text_wrap(ui, n->font, n->font_size, n->text, n->text_len, n->rect.w + 0.5f, wrap_buf, 32);
