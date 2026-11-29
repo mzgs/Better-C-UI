@@ -266,20 +266,47 @@ static int cui__line_count(cui_ctx *ui, int c) {
     return k;
 }
 
-/* Pass 1: content widths, bottom up. */
-static void cui__measure_w(cui_ctx *ui, int i) {
+/* Forward declaration for CUI_DIRECTION_AUTO inside cui__measure_w. */
+#ifdef CUI_TEXT_SHAPING
+static int cui__first_strong(cui_ctx *ui, int i);
+#endif
+
+/* Pass 1: direction (top down when do_dir) + content widths (bottom up). */
+static void cui__measure_w(cui_ctx *ui, int i, bool inherited_rtl, bool do_dir) {
     cui_node *n = &ui->nodes[i];
-    for (int c = n->first; c >= 0; c = ui->nodes[c].next) cui__measure_w(ui, c);
-    for (int c = n->abs_first; c >= 0; c = ui->nodes[c].next) cui__measure_w(ui, c);
+    if (do_dir) {
+        int d = n->direction;
+#ifdef CUI_TEXT_SHAPING
+        if (d == CUI_DIRECTION_AUTO) d = cui__first_strong(ui, i);
+#endif
+        n->rtl = d == CUI_DIRECTION_RTL || (!d && inherited_rtl);
+        if (!(n->flags & CUI_NF_TEXT) && n->text_align != CUI_TEXT_START) {
+            if (n->text_align == CUI_TEXT_CENTER) n->justify = CUI_JUSTIFY_CENTER;
+            else if (n->text_align == CUI_TEXT_END) n->justify = CUI_JUSTIFY_END;
+            else n->justify = (n->text_align == CUI_TEXT_RIGHT) != n->rtl ? CUI_JUSTIFY_END : CUI_JUSTIFY_START;
+        }
+    }
+    bool rtl = n->rtl;
+    for (int c = n->first; c >= 0; c = ui->nodes[c].next) cui__measure_w(ui, c, rtl, do_dir);
+    for (int c = n->abs_first; c >= 0; c = ui->nodes[c].next) cui__measure_w(ui, c, rtl, do_dir);
     n = &ui->nodes[i];
     float pref = 0, minc = 0;
     if (n->flags & CUI_NF_TEXT) {
 #ifdef CUI_TEXT_SHAPING
         ui->text_direction = n->rtl ? CUI_DIRECTION_RTL : CUI_DIRECTION_LTR;
 #endif
-        pref = cui__text_width(ui, n->font, n->font_size, n->text, n->text_len, (n->flags & CUI_NF_TABULAR) != 0);
-        if (n->flags & CUI_NF_WRAP) minc = cui__text_min_width(ui, n->font, n->font_size, n->text, n->text_len);
-        else minc = CUI_MIN(pref, n->font_size * 2.5f);   /* single lines can shrink and show an ellipsis */
+        bool tab = (n->flags & CUI_NF_TABULAR) != 0;
+        pref = cui__text_width(ui, n->font, n->font_size, n->text, n->text_len, tab);
+        if (n->flags & CUI_NF_WRAP) {
+            bool has_break = false;
+            for (int k = 0; k < n->text_len; k++) {
+                char b = n->text[k];
+                if (b == ' ' || b == '\n' || b == '\t') { has_break = true; break; }
+            }
+            minc = (has_break || tab) ? cui__text_min_width(ui, n->font, n->font_size, n->text, n->text_len) : pref;
+        } else {
+            minc = CUI_MIN(pref, n->font_size * 2.5f);   /* single lines can shrink and show an ellipsis */
+        }
 #ifdef CUI_TEXT_SHAPING
         ui->text_direction = 0;
 #endif
@@ -527,10 +554,41 @@ static void cui__measure_h(cui_ctx *ui, int i) {
         ui->text_direction = n->rtl ? CUI_DIRECTION_RTL : CUI_DIRECTION_LTR;
 #endif
         if (n->flags & CUI_NF_WRAP) {
-            lines = cui__text_wrap(ui, n->font, n->font_size, n->text, n->text_len, n->rect.w + 0.5f, NULL, 0);
-            if (lines < 1) lines = 1;
-            n->lines = cui__frame_alloc(ui, sizeof(cui_text_layout_line) * (size_t)lines);
-            cui__text_wrap(ui, n->font, n->font_size, n->text, n->text_len, n->rect.w + 0.5f, n->lines, lines);
+            bool single_ok = n->w.kind != CUI_SIZE_FIXED && n->pref_hint == 0 && n->min_w == 0 &&
+                             n->text_align == CUI_TEXT_START && !(n->flags & CUI_NF_TABULAR) &&
+                             n->pref_w <= n->rect.w + 0.01f &&
+                             (n->text_len == 0 || (n->text[n->text_len - 1] != ' ' && n->text[n->text_len - 1] != '\t'))
+#ifdef CUI_TEXT_SHAPING
+                             && !ui->text_paragraph
+#endif
+                             ;
+            if (single_ok) {
+                for (int k = 0; k < n->text_len; k++) {
+                    unsigned char b = (unsigned char)n->text[k];
+                    if (b == '\n' || b >= 0x80) { single_ok = false; break; }
+                }
+            }
+            if (single_ok) {
+                lines = 1;
+                n->lines = cui__frame_alloc(ui, sizeof(cui_text_layout_line));
+                n->lines[0].start = 0;
+                n->lines[0].end = n->text_len;
+                n->lines[0].width = n->pref_w;
+            } else {
+                cui_text_layout_line wrap_buf[32];
+                lines = cui__text_wrap(ui, n->font, n->font_size, n->text, n->text_len, n->rect.w + 0.5f, wrap_buf, 32);
+                if (lines < 1) {
+                    lines = 1;
+                    n->lines = cui__frame_alloc(ui, sizeof(cui_text_layout_line));
+                    memset(n->lines, 0, sizeof(cui_text_layout_line));
+                } else if (lines <= 32) {
+                    n->lines = cui__frame_alloc(ui, sizeof(cui_text_layout_line) * (size_t)lines);
+                    memcpy(n->lines, wrap_buf, sizeof(cui_text_layout_line) * (size_t)lines);
+                } else {
+                    n->lines = cui__frame_alloc(ui, sizeof(cui_text_layout_line) * (size_t)lines);
+                    cui__text_wrap(ui, n->font, n->font_size, n->text, n->text_len, n->rect.w + 0.5f, n->lines, lines);
+                }
+            }
         } else {
             lines = 1;
             for (int k = 0; k < n->text_len; k++) if (n->text[k] == '\n') lines++;
@@ -854,7 +912,7 @@ static cui_rect cui__anchor_rect(cui_ctx *ui, cui_id anchor) {
 static void cui__layout_float(cui_ctx *ui, int i) {
     cui_node *n = &ui->nodes[i];
     float vw = ui->vw, vh = ui->vh, margin = 8;
-    cui__measure_w(ui, i);
+    cui__measure_w(ui, i, false, false);
     n = &ui->nodes[i];
     if (n->placement == CUI__PLACE_FULL) n->rect.w = vw;
     else if (n->w.kind == CUI_SIZE_FIXED) n->rect.w = n->w.value;
@@ -917,13 +975,12 @@ static void cui__layout_float(cui_ctx *ui, int i) {
 void cui__layout(cui_ctx *ui) {
     if (ui->node_count == 0) return;
     cui_node *root = &ui->nodes[0];
-    cui__resolve_direction(ui, 0, false);
+    cui__measure_w(ui, 0, false, true);
+    root = &ui->nodes[0];
     for (int k = 0; k < ui->float_count; k++) {
         int i = ui->float_roots[k], parent = ui->nodes[i].parent;
         cui__resolve_direction(ui, i, parent >= 0 ? ui->nodes[parent].rtl : root->rtl);
     }
-    cui__measure_w(ui, 0);
-    root = &ui->nodes[0];
     root->rect.x = 0; root->rect.y = 0;
     root->rect.w = ui->vw;
     cui__resolve_w(ui, 0);

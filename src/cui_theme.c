@@ -7,16 +7,38 @@
 
 /* ---- color math ---- */
 
+static float cui__srgb_lut[256];
+static float cui__lin_lut[1025];
+static bool cui__theme_luts_ready;
+
 static float cui__srgb_to_linear(float c) { return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f); }
+
+static void cui__theme_ensure_luts(void) {
+    if (cui__theme_luts_ready) return;
+    for (int i = 0; i < 256; i++) cui__srgb_lut[i] = cui__srgb_to_linear(i / 255.0f);
+    for (int i = 0; i <= 1024; i++) {
+        float c = i / 1024.0f;
+        cui__lin_lut[i] = c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+    }
+    cui__theme_luts_ready = true;
+}
+
 static float cui__linear_to_srgb(float c) {
     c = cui__clampf(c, 0, 1);
-    return c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+    if (c <= 0.0031308f) return c * 12.92f;
+    cui__theme_ensure_luts();
+    float scaled = c * 1024.0f;
+    int idx = (int)scaled;
+    if (idx >= 1024) return 1.0f;
+    float frac = scaled - (float)idx;
+    return cui__lin_lut[idx] + (cui__lin_lut[idx + 1] - cui__lin_lut[idx]) * frac;
 }
 
 typedef struct { float L, a, b; } cui__lab;
 
 static cui__lab cui__to_oklab(cui_color c) {
-    float r = cui__srgb_to_linear(c.r / 255.0f), g = cui__srgb_to_linear(c.g / 255.0f), b = cui__srgb_to_linear(c.b / 255.0f);
+    cui__theme_ensure_luts();
+    float r = cui__srgb_lut[c.r], g = cui__srgb_lut[c.g], b = cui__srgb_lut[c.b];
     float l = 0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b;
     float m = 0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b;
     float s = 0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b;
@@ -69,21 +91,23 @@ cui_color cui_mix(cui_color a, cui_color b, float t) {
 }
 
 static float cui__rel_lum(cui_color c) {
-    return 0.2126f * cui__srgb_to_linear(c.r / 255.0f) + 0.7152f * cui__srgb_to_linear(c.g / 255.0f) + 0.0722f * cui__srgb_to_linear(c.b / 255.0f);
+    cui__theme_ensure_luts();
+    return 0.2126f * cui__srgb_lut[c.r] + 0.7152f * cui__srgb_lut[c.g] + 0.0722f * cui__srgb_lut[c.b];
 }
 
 /* fg, stepped in OKLab lightness away from bg until it reaches the WCAG ratio: tinted text keeps its hue and stays readable */
 cui_color cui__legible(cui_color fg, cui_color bg, float ratio) {
     float lb = cui__rel_lum(bg);
+    float lf = cui__rel_lum(fg);
+    if ((CUI_MAX(lf, lb) + 0.05f) / (CUI_MIN(lf, lb) + 0.05f) >= ratio) return fg;
     bool darken = lb > 0.18f;
     cui__lab o = cui__to_oklab(fg);
     for (int k = 0; k < 24; k++) {
-        float lf = cui__rel_lum(fg);
-        float cr = (CUI_MAX(lf, lb) + 0.05f) / (CUI_MIN(lf, lb) + 0.05f);
-        if (cr >= ratio) break;
         o.L = cui__clampf(o.L + (darken ? -0.025f : 0.025f), 0, 1);
         o.a *= 0.97f; o.b *= 0.97f;
         fg = cui__from_oklab(o, fg.a / 255.0f);
+        lf = cui__rel_lum(fg);
+        if ((CUI_MAX(lf, lb) + 0.05f) / (CUI_MIN(lf, lb) + 0.05f) >= ratio) break;
     }
     return fg;
 }

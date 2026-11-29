@@ -570,18 +570,30 @@ static float cui__advance_em(cui_font_data *fd, int gi, uint32_t cp) {
     return adv / fd->upem;
 }
 
+static const float *cui__kern_ensure_ascii(cui_ctx *ui, cui_font_data *fd) {
+    if (fd->is_icon) return NULL;
+    if (!fd->kern_ascii) {
+        fd->kern_ascii = cui__alloc(ui, sizeof(float) * 95 * 95);
+        for (int i = 0; i < 95; i++) {
+            int g1 = fd->gi_ascii[i + 32];
+            if (!g1) {
+                memset(fd->kern_ascii + i * 95, 0, sizeof(float) * 95);
+                continue;
+            }
+            for (int j = 0; j < 95; j++) {
+                int g2 = fd->gi_ascii[j + 32];
+                fd->kern_ascii[i * 95 + j] = g2 ? stbtt_GetGlyphKernAdvance(&fd->info, g1, g2) / fd->upem : 0;
+            }
+        }
+    }
+    return fd->kern_ascii;
+}
+
 static float cui__kern_em(cui_ctx *ui, cui_font_data *fd, uint32_t a, uint32_t b, int ga, int gb) {
     if (fd->is_icon) return 0;
     if (a >= 32 && a < 127 && b >= 32 && b < 127) {
-        if (!fd->kern_ascii) {
-            fd->kern_ascii = cui__alloc(ui, sizeof(float) * 95 * 95);
-            for (int i = 0; i < 95; i++)
-                for (int j = 0; j < 95; j++) {
-                    int g1 = fd->gi_ascii[i + 32], g2 = fd->gi_ascii[j + 32];
-                    fd->kern_ascii[i * 95 + j] = (g1 && g2) ? stbtt_GetGlyphKernAdvance(&fd->info, g1, g2) / fd->upem : 0;
-                }
-        }
-        return fd->kern_ascii[(a - 32) * 95 + (b - 32)];
+        const float *k = cui__kern_ensure_ascii(ui, fd);
+        return k[(a - 32) * 95 + (b - 32)];
     }
     return stbtt_GetGlyphKernAdvance(&fd->info, ga, gb) / fd->upem;
 }
@@ -589,6 +601,8 @@ static float cui__kern_em(cui_ctx *ui, cui_font_data *fd, uint32_t a, uint32_t b
 /* Iterates glyphs with their pen positions (points). */
 typedef struct {
     cui_ctx *ui;
+    cui_font_data *fd;
+    const float *kern;
     cui_font font;
     float size;
     bool tabular;
@@ -612,36 +626,72 @@ typedef struct {
 
 static void cui__iter_init(cui__glyph_iter *it, cui_ctx *ui, cui_font font, float size, const char *s, int len, bool tab) {
     memset(it, 0, sizeof *it);
-    it->ui = ui; it->font = font; it->size = size; it->s = s; it->len = len; it->tabular = tab;
+    cui_font_data *fd = cui__fd(ui, font);
+    it->ui = ui; it->fd = fd; it->kern = fd ? cui__kern_ensure_ascii(ui, fd) : NULL;
+    it->font = font; it->size = size; it->s = s; it->len = len; it->tabular = tab;
     it->prev_font = -1;
     it->track = size * (-0.0223f + 0.185f * expf(-0.1745f * size));
 }
 
 static bool cui__iter_next(cui__glyph_iter *it) {
-    if (it->pos >= it->len) return false;
+    int pos = it->pos;
+    if (pos >= it->len) return false;
+    unsigned char b0 = (unsigned char)it->s[pos];
+    cui_font_data *fd = it->fd;
+    if (b0 < 0x80 && fd) {
+        int gi = fd->gi_ascii[b0];
+        if (gi || b0 == ' ') {
+            uint32_t cp = (uint32_t)b0;
+            it->start = pos;
+            it->end = pos + 1;
+            it->pos = pos + 1;
+            float gs = it->size;
+            bool tab_pair = it->tabular && ((b0 >= '0' && b0 <= '9') || (it->prev_cp >= '0' && it->prev_cp <= '9'));
+            if (it->prev_font == it->font && it->prev_gi && gi && !tab_pair) {
+                if (it->kern && it->prev_cp >= 32 && it->prev_cp < 127 && b0 >= 32 && b0 < 127)
+                    it->x += it->kern[(it->prev_cp - 32) * 95 + (cp - 32)] * gs;
+                else if (!fd->is_icon)
+                    it->x += cui__kern_em(it->ui, fd, it->prev_cp, cp, it->prev_gi, gi) * gs;
+            }
+            float adv = fd->adv_ascii[b0] * gs;
+            it->center_off = 0;
+            if (it->tabular && b0 >= '0' && b0 <= '9' && fd->tab_adv > 0) {
+                float ta = fd->tab_adv * gs;
+                it->center_off = (ta - adv) * 0.5f;
+                adv = ta;
+            }
+            if (!fd->is_icon) { adv += it->track; it->center_off += it->track * 0.5f; }
+            it->cp = cp; it->gi = gi; it->gfont = it->font; it->gsize = gs;
+            it->gx = it->x;
+            it->adv = adv;
+            it->x += adv;
+            it->prev_cp = cp; it->prev_gi = gi; it->prev_font = it->font;
+            return true;
+        }
+    }
     cui_ctx *ui = it->ui;
     uint32_t cp;
-    int n = cui__utf8_decode(it->s + it->pos, it->len - it->pos, &cp);
-    it->start = it->pos;
-    it->end = it->pos + n;
-    it->pos += n;
+    int n = cui__utf8_decode(it->s + pos, it->len - pos, &cp);
+    it->start = pos;
+    it->end = pos + n;
+    it->pos = pos + n;
     cui_font gf; int gi;
     cui__find_glyph(ui, it->font, cp, &gf, &gi);
     if (gf < 0) return false;
-    cui_font_data *fd = &ui->fonts[gf];
+    cui_font_data *gfd = &ui->fonts[gf];
     float gs = cui__glyph_size(ui, it->font, gf, it->size);
     /* tabular figures sit in fixed cells: no kerning against a digit, or "3:18" and "3:42" would differ in width */
     bool tab_pair = it->tabular && ((cp >= '0' && cp <= '9') || (it->prev_cp >= '0' && it->prev_cp <= '9'));
-    if (it->prev_font == gf && it->prev_gi && gi && !tab_pair) it->x += cui__kern_em(ui, fd, it->prev_cp, cp, it->prev_gi, gi) * gs;
-    float adv = cui__advance_em(fd, gi, cp) * gs;
+    if (it->prev_font == gf && it->prev_gi && gi && !tab_pair) it->x += cui__kern_em(ui, gfd, it->prev_cp, cp, it->prev_gi, gi) * gs;
+    float adv = cui__advance_em(gfd, gi, cp) * gs;
     it->center_off = 0;
-    if (it->tabular && cp >= '0' && cp <= '9' && fd->tab_adv > 0) {
-        float ta = fd->tab_adv * gs;
+    if (it->tabular && cp >= '0' && cp <= '9' && gfd->tab_adv > 0) {
+        float ta = gfd->tab_adv * gs;
         it->center_off = (ta - adv) * 0.5f;
         adv = ta;
     }
     /* optical tracking: a touch looser when small, tighter as text grows */
-    if (!fd->is_icon) { adv += it->track; it->center_off += it->track * 0.5f; }
+    if (!gfd->is_icon) { adv += it->track; it->center_off += it->track * 0.5f; }
     it->cp = cp; it->gi = gi; it->gfont = gf; it->gsize = gs;
     it->gx = it->x;
     it->adv = adv;
@@ -655,6 +705,7 @@ bool cui__text_needs_shaping(cui_ctx *ui, const char *text, int len) {
     if (ui->text_unshaped) return false;
     if (ui->text_paragraph) return true;
     for (int p = 0; p < len;) {
+        if ((unsigned char)text[p] < 0x80) { p++; continue; }
         uint32_t cp;
         p += cui__utf8_decode(text + p, len - p, &cp);
         if ((cp >= 0x590 && cp <= 0x8ff) || (cp >= 0xfb1d && cp <= 0xfdff) ||
@@ -671,6 +722,44 @@ static float cui__shape_run(cui_ctx *ui, cui_font font, float size, const char *
 static float cui__text_width_raw(cui_ctx *ui, cui_font font, float size, const char *text, int len, bool tabular) {
     if (font < 0 || !text) return 0;
     if (len < 0) len = (int)strlen(text);
+    if (len == 0) return 0;
+    /* Fast path for pure-ASCII strings (no shaping, no glyph iterator overhead). */
+#ifdef CUI_TEXT_SHAPING
+    if (!ui->text_paragraph)
+#endif
+    {
+        cui_font_data *fd = cui__fd(ui, font);
+        if (fd && !fd->is_icon) {
+            bool ascii_ok = true;
+            for (int k = 0; k < len; k++) {
+                unsigned char b = (unsigned char)text[k];
+                if (b >= 0x80 || (!fd->gi_ascii[b] && b != ' ' && b != '\n')) { ascii_ok = false; break; }
+            }
+            if (ascii_ok) {
+                const float *kern = cui__kern_ensure_ascii(ui, fd);
+                float track = size * (-0.0223f + 0.185f * expf(-0.1745f * size));
+                float x = 0, maxw = 0;
+                unsigned char prev_b = 0;
+                int prev_gi = 0;
+                for (int k = 0; k < len; k++) {
+                    unsigned char b = (unsigned char)text[k];
+                    if (b == '\n') {
+                        if (x > maxw) maxw = x;
+                        x = 0; prev_gi = 0; prev_b = 0;
+                        continue;
+                    }
+                    int gi = fd->gi_ascii[b];
+                    bool tab_pair = tabular && ((b >= '0' && b <= '9') || (prev_b >= '0' && prev_b <= '9'));
+                    if (prev_gi && gi && !tab_pair && prev_b >= 32 && prev_b < 127 && b >= 32 && b < 127)
+                        x += kern[(prev_b - 32) * 95 + (b - 32)] * size;
+                    float adv = (tabular && b >= '0' && b <= '9' && fd->tab_adv > 0) ? fd->tab_adv * size : fd->adv_ascii[b] * size;
+                    x += adv + track;
+                    prev_b = b; prev_gi = gi;
+                }
+                return CUI_MAX(maxw, x);
+            }
+        }
+    }
 #ifdef CUI_TEXT_SHAPING
     if (cui__text_needs_shaping(ui, text, len)) {
         float maxw = 0;
@@ -794,7 +883,8 @@ static int cui__text_wrap_greedy(cui_ctx *ui, cui_font font, float size, const c
     /* last line, trimmed of trailing spaces */
     int e = len;
     while (e > line_start && (text[e - 1] == ' ' || text[e - 1] == '\t')) e--;
-    CUI__EMIT(line_start, e, cui__text_width_raw(ui, font, size, text + line_start, e - line_start, false));
+    float last_w = (line_start == 0 && e == len) ? it.x : cui__text_width_raw(ui, font, size, text + line_start, e - line_start, false);
+    CUI__EMIT(line_start, e, last_w);
 #undef CUI__EMIT
     return count;
 }

@@ -347,7 +347,7 @@ cui_state_entry *cui__state_entry(cui_ctx *ui, cui_id id) {
         ui->state_free = ui->states[idx].next;
     } else {
         CUI__GROW(ui, ui->states, ui->state_count, ui->state_cap, 1);
-        if (ui->state_count + 1 > ui->bucket_count) cui__state_rehash(ui, ui->bucket_count * 2);
+        if ((ui->state_count + 1) * 2 > ui->bucket_count) cui__state_rehash(ui, ui->bucket_count * 2);
         idx = ui->state_count++;
     }
     e = &ui->states[idx];
