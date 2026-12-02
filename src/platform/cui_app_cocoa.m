@@ -128,6 +128,8 @@ static cui_key cui__mac_key(NSEvent *e) {
 
 - (void)mouseAt:(NSEvent *)e {
     if (!self.app) return;
+    int mods = cui__mac_mods(e.modifierFlags);
+    if (mods != cui_key_mods(self.app->ui)) cui_input_key(self.app->ui, CUI_KEY_NONE, false, mods);
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
     float backing = 1.0f, s = cui__mac_scale(self.window, &backing);
     float k = backing / s;

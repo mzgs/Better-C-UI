@@ -698,12 +698,18 @@ static void cui__x11_event(cui_app *app, XEvent *ev) {
         app->force_present = true;
         cui_request_redraw(ui);
         break;
-    case MotionNotify:
+    case MotionNotify: {
+        int cm = cui__x11_mods(ev->xmotion.state);
+        if (cm != cui_key_mods(ui)) cui_input_key(ui, CUI_KEY_NONE, false, cm);
         cui_input_mouse_move(ui, ev->xmotion.x / s, ev->xmotion.y / s);
         break;
-    case EnterNotify:
+    }
+    case EnterNotify: {
+        int cm = cui__x11_mods(ev->xcrossing.state);
+        if (cm != cui_key_mods(ui)) cui_input_key(ui, CUI_KEY_NONE, false, cm);
         cui_input_mouse_move(ui, ev->xcrossing.x / s, ev->xcrossing.y / s);
         break;
+    }
     case LeaveNotify:
         if (!cui_mouse_down(ui, CUI_MOUSE_LEFT)) cui_input_mouse_leave(ui);
         break;
@@ -711,6 +717,8 @@ static void cui__x11_event(cui_app *app, XEvent *ev) {
     case ButtonRelease: {
         bool down = ev->type == ButtonPress;
         unsigned int b = ev->xbutton.button;
+        int cm = cui__x11_mods(ev->xbutton.state);
+        if (cm != cui_key_mods(ui)) cui_input_key(ui, CUI_KEY_NONE, false, cm);
         cui_input_mouse_move(ui, ev->xbutton.x / s, ev->xbutton.y / s);
         if (b == Button1) cui_input_mouse_button(ui, CUI_MOUSE_LEFT, down);
         else if (b == Button2) cui_input_mouse_button(ui, CUI_MOUSE_MIDDLE, down);

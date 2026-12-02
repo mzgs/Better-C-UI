@@ -1237,6 +1237,7 @@ static void page_files(cui_ctx *ui) {
         else if (c[0]) cui_terminal_printf(&term, "\x1b[31m%s: command not found\x1b[0m\n", c);
     }
     if (tr.interrupt) cui_toast(ui, "Interrupted");
+    if (tr.link) cui_toast(ui, tr.link);
 }
 
 /* ---- developer tools ----------------------------------------------------- */

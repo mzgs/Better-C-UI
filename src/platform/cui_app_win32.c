@@ -314,14 +314,17 @@ static LRESULT CALLBACK cui__win32_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         mm->ptMinTrackSize.y = r.bottom - r.top;
         return 0;
     }
-    case WM_MOUSEMOVE:
+    case WM_MOUSEMOVE: {
         if (w && !w->tracking) {
             TRACKMOUSEEVENT tme = { sizeof tme, TME_LEAVE, hwnd, 0 };
             TrackMouseEvent(&tme);
             w->tracking = true;
         }
+        int cm = cui__win32_mods();
+        if (cm != cui_key_mods(ui)) cui_input_key(ui, CUI_KEY_NONE, false, cm);
         cui_input_mouse_move(ui, (float)GET_X_LPARAM(lp) / s, (float)GET_Y_LPARAM(lp) / s);
         return 0;
+    }
     case WM_MOUSELEAVE:
         if (w) w->tracking = false;
         cui_input_mouse_leave(ui);
@@ -331,6 +334,8 @@ static LRESULT CALLBACK cui__win32_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         bool down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN;
         cui_mouse_button b = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) ? CUI_MOUSE_LEFT
                            : (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? CUI_MOUSE_RIGHT : CUI_MOUSE_MIDDLE;
+        int cm = cui__win32_mods();
+        if (cm != cui_key_mods(ui)) cui_input_key(ui, CUI_KEY_NONE, false, cm);
         cui_input_mouse_move(ui, (float)GET_X_LPARAM(lp) / s, (float)GET_Y_LPARAM(lp) / s);
         cui_input_mouse_button(ui, b, down);
         if (down) SetCapture(hwnd);

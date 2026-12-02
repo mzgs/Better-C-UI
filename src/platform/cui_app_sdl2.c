@@ -215,13 +215,20 @@ static void cui__sdl_event(cui_app *app, SDL_Event *e) {
                  e->window.event == SDL_WINDOWEVENT_RESTORED) app->force_present = true;
         cui_request_redraw(ui);
         break;
-    case SDL_MOUSEMOTION: cui_input_mouse_move(ui, (float)e->motion.x / is, (float)e->motion.y / is); break;
+    case SDL_MOUSEMOTION: {
+        int cm = cui__sdl_mods(SDL_GetModState());
+        if (cm != cui_key_mods(ui)) cui_input_key(ui, CUI_KEY_NONE, false, cm);
+        cui_input_mouse_move(ui, (float)e->motion.x / is, (float)e->motion.y / is);
+        break;
+    }
     case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: {
         cui_mouse_button b;
         if (e->button.button == SDL_BUTTON_LEFT) b = CUI_MOUSE_LEFT;
         else if (e->button.button == SDL_BUTTON_RIGHT) b = CUI_MOUSE_RIGHT;
         else if (e->button.button == SDL_BUTTON_MIDDLE) b = CUI_MOUSE_MIDDLE;
         else break;
+        int cm = cui__sdl_mods(SDL_GetModState());
+        if (cm != cui_key_mods(ui)) cui_input_key(ui, CUI_KEY_NONE, false, cm);
         cui_input_mouse_move(ui, (float)e->button.x / is, (float)e->button.y / is);
         cui_input_mouse_button(ui, b, e->type == SDL_MOUSEBUTTONDOWN);
         break;

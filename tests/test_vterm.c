@@ -610,6 +610,192 @@ static void test_vterm_regressions(void) {
     cui_sw_destroy(sw);
 }
 
+static void test_vterm_plain_text_links(void) {
+    cui_sw_renderer *sw = NULL;
+    mock_plat mp;
+    cui_ctx *ui = make_ctx(&sw, &mp);
+    uint8_t *fb = (uint8_t *)calloc(800 * 500 * 4, 1);
+
+    test_sink sink;
+    memset(&sink, 0, sizeof sink);
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.cols = 60;
+    d.rows = 12;
+    d.scrollback_lines = 50;
+    d.no_pty = true;
+    d.user = &sink;
+    d.on_link = sink_link;
+
+    cui_vterm_session *t = cui_vterm_create(&d);
+
+    cui_text_metrics m0 = cui_measure_text(ui, CUI_FONT_MONO, 13.0f, "0", 1);
+    float cw = m0.width > 1.0f ? m0.width : 13.0f * 0.6f;
+    float ch = 18.0f; /* ceilf(13.0f * 1.35f) */
+    float pad_x = 10.0f, pad_y = 8.0f;
+
+    /* Layout first so grid matches wide canvas before feeding test lines */
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    cui_end_frame(ui);
+
+    const char *lines =
+        "See (https://en.wikipedia.org/wiki/C_(lang)), ok\r\n"
+        "www.example.com/docs. mailto:dev@example.com\r\n"
+        "\xe2\x94\x82https://box.example/ok\xe2\x94\x82 http://[::1]:8080/a\r\n"
+        "bad: https:// www.nodot foo.www.bar.com\r\n"
+        "\x1b]8;;https://target.example\x07https://display.example\x1b]8;;\x07\r\n";
+    cui_vterm_clear(t, true);
+    cui_vterm_feed(t, lines, strlen(lines));
+
+    /* 1. Plain hover over balanced-paren URL without Primary */
+    float x_wiki = pad_x + 12.5f * cw;
+    float y_row0 = pad_y + 0.5f * ch;
+    cui_input_mouse_move(ui, x_wiki, y_row0);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm_result r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.hovered_link && strcmp(r.hovered_link, "https://en.wikipedia.org/wiki/C_(lang)") == 0,
+          "plain-text URL with balanced parens detected on hover");
+    CHECK(r.clicked_link == NULL, "hover alone does not click link");
+    CHECK(cui_get_cursor(ui) == CUI_CURSOR_TEXT, "plain hover keeps text cursor");
+    cui_end_frame(ui);
+
+    /* 2. Plain click without Primary does NOT activate link */
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.clicked_link == NULL && sink.links == 0, "click without Primary does not open link");
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    cui_end_frame(ui);
+
+    /* 3. Primary+click opens plain-text URL, sets hand cursor, and doesn't start selection */
+    cui_input_key(ui, CUI_KEY_NONE, false, CUI_MOD_PRIMARY);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.clicked_link && strcmp(r.clicked_link, "https://en.wikipedia.org/wiki/C_(lang)") == 0,
+          "Primary+click opens plain-text URL");
+    CHECK(sink.links == 1 && strcmp(sink.link, "https://en.wikipedia.org/wiki/C_(lang)") == 0,
+          "on_link called for plain-text URL");
+    CHECK(cui_get_cursor(ui) == CUI_CURSOR_HAND, "Primary+hover sets hand cursor for plain-text URL");
+    CHECK(!cui_vterm_has_selection(t), "Primary+click on link does not start selection");
+    cui_end_frame(ui);
+    cui_sw_render(sw, cui_get_draw_data(ui), fb, 800, 500, 800 * 4, CUI_SW_RGBA);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+
+    /* 4. www. normalization + trailing dot trim */
+    float y_row1 = pad_y + 1.5f * ch;
+    cui_input_mouse_move(ui, pad_x + 4.5f * cw, y_row1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.clicked_link && strcmp(r.clicked_link, "https://www.example.com/docs") == 0,
+          "www. link normalized with https:// and trailing dot trimmed");
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+
+    /* 5. mailto: detection */
+    cui_input_mouse_move(ui, pad_x + 25.5f * cw, y_row1);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.hovered_link && strcmp(r.hovered_link, "mailto:dev@example.com") == 0,
+          "mailto: link detected");
+    cui_end_frame(ui);
+
+    /* 6. Box-drawing border stop & IPv6 URL */
+    float y_row2 = pad_y + 2.5f * ch;
+    cui_input_mouse_move(ui, pad_x + 5.5f * cw, y_row2);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.hovered_link && strcmp(r.hovered_link, "https://box.example/ok") == 0,
+          "URL stops at box-drawing border glyph");
+    cui_end_frame(ui);
+
+    cui_input_mouse_move(ui, pad_x + 28.5f * cw, y_row2);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.hovered_link && strcmp(r.hovered_link, "http://[::1]:8080/a") == 0,
+          "IPv6 bracketed URL detected");
+    cui_end_frame(ui);
+
+    /* 7. Invalid URLs rejected */
+    float y_row3 = pad_y + 3.5f * ch;
+    cui_input_mouse_move(ui, pad_x + 7.5f * cw, y_row3);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.hovered_link == NULL, "bare scheme https:// rejected");
+    cui_end_frame(ui);
+
+    cui_input_mouse_move(ui, pad_x + 16.5f * cw, y_row3);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.hovered_link == NULL, "www.nodot rejected");
+    cui_end_frame(ui);
+
+    cui_input_mouse_move(ui, pad_x + 30.5f * cw, y_row3);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.hovered_link == NULL, "foo.www.bar.com rejected");
+    cui_end_frame(ui);
+
+    /* 8. OSC 8 takes precedence over plain-text display URL */
+    float y_row4 = pad_y + 4.5f * ch;
+    cui_input_mouse_move(ui, pad_x + 5.5f * cw, y_row4);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.hovered_link && strcmp(r.hovered_link, "https://target.example") == 0,
+          "OSC 8 URI takes precedence over plain-text display URL");
+    cui_end_frame(ui);
+
+    /* 9. Padding margin outside grid does not falsely hover col 0 link */
+    cui_input_mouse_move(ui, 2.0f, y_row1);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.hovered_link == NULL, "hovering left padding outside grid does not match col 0 link");
+    cui_end_frame(ui);
+
+    /* 10. Soft-wrapped URL across two rows + scrollback URL */
+    for (int f = 0; f < 2; f++) {
+        cui_begin_frame(ui, 1.0f / 60.0f);
+        cui_vterm(ui, "vt-links", t, .width = CUI_PX(260), .height = CUI_PX(100));
+        cui_end_frame(ui);
+    }
+    CHECK(cui_vterm_cols(t) < 40, "narrow terminal wraps 48-char URL line");
+    cui_vterm_clear(t, true);
+    const char *wrapped = "Go https://github.com/mzgs/Better-C-UI/issues/42\r\n";
+    cui_vterm_feed(t, wrapped, strlen(wrapped));
+    /* Row 1 holds wrapped tail */
+    cui_input_mouse_move(ui, pad_x + 3.5f * cw, pad_y + 1.5f * ch);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(260), .height = CUI_PX(100));
+    CHECK(r.clicked_link && strcmp(r.clicked_link, "https://github.com/mzgs/Better-C-UI/issues/42") == 0,
+          "soft-wrapped plain-text URL detected and clicked from continuation row");
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+
+    /* Push wrapped URL into scrollback, scroll up to it, and click it */
+    for (int k = 0; k < 10; k++) cui_vterm_feed(t, "filler line\r\n", 13);
+    cui_vterm_scroll_to_top(t);
+    cui_input_mouse_move(ui, pad_x + 5.5f * cw, pad_y + 0.5f * ch);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(260), .height = CUI_PX(100));
+    CHECK(r.clicked_link && strcmp(r.clicked_link, "https://github.com/mzgs/Better-C-UI/issues/42") == 0,
+          "wrapped plain-text URL in scrollback detected and clicked");
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_input_key(ui, CUI_KEY_NONE, false, 0);
+
+    free(fb);
+    cui_vterm_destroy(t);
+    cui_destroy(ui);
+    cui_sw_destroy(sw);
+}
+
 #ifndef _WIN32
 static void test_vterm_posix_pty(void) {
     test_sink sink;
@@ -664,6 +850,7 @@ int main(void) {
     test_vterm_widget_input_focus_render();
     test_vterm_customization_links_dialog_drops();
     test_vterm_regressions();
+    test_vterm_plain_text_links();
 #ifndef _WIN32
     test_vterm_posix_pty();
 #endif

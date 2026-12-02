@@ -99,13 +99,15 @@ static void cb_enter(GLFWwindow *w, int entered) {
     if (!entered && !cui_mouse_down(ui, CUI_MOUSE_LEFT)) cui_input_mouse_leave(ui);
 }
 static void cb_button(GLFWwindow *w, int b, int action, int mods) {
-    (void)mods;
     cui_mouse_button mb;
     if (b == GLFW_MOUSE_BUTTON_LEFT) mb = CUI_MOUSE_LEFT;
     else if (b == GLFW_MOUSE_BUTTON_RIGHT) mb = CUI_MOUSE_RIGHT;
     else if (b == GLFW_MOUSE_BUTTON_MIDDLE) mb = CUI_MOUSE_MIDDLE;
     else return;
-    cui_input_mouse_button(cui__glfw_app(w)->ui, mb, action == GLFW_PRESS);
+    cui_ctx *ui = cui__glfw_app(w)->ui;
+    int cm = cui__glfw_mods(mods);
+    if (cm != cui_key_mods(ui)) cui_input_key(ui, CUI_KEY_NONE, false, cm);
+    cui_input_mouse_button(ui, mb, action == GLFW_PRESS);
 }
 static void cb_scroll(GLFWwindow *w, double dx, double dy) { cui_input_scroll(cui__glfw_app(w)->ui, (float)-dx, (float)dy); }
 static void cb_key(GLFWwindow *w, int key, int sc, int action, int mods) {

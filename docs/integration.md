@@ -123,7 +123,7 @@ cmake --build build-vterm --parallel
 ./build-vterm/examples/terminal
 ```
 
-`cui_vterm_create()` spawns a real PTY (`forkpty` on macOS/Linux/BSD, ConPTY on Windows) with a background reader thread that wakes the UI via `cui_app_wakeup()`, or runs headlessly with `.no_pty = true` for custom streams (SSH, serial, tests). Customize colors, 16-color palettes, background image/opacity, cursor style/blink rate, visual bell, font/size/line-height/cell width, scrollbar width, Option-as-Alt, OSC 52 clipboard access, OSC 8 clickable hyperlinks (`on_link` / `hovered_link` / `clicked_link`), custom `on_key` intercept hooks, custom `word_delimiters`, and scrollback depth via `cui_vterm_theme` and `cui_vterm(...)`:
+`cui_vterm_create()` spawns a real PTY (`forkpty` on macOS/Linux/BSD, ConPTY on Windows) with a background reader thread that wakes the UI via `cui_app_wakeup()`, or runs headlessly with `.no_pty = true` for custom streams (SSH, serial, tests). Customize colors, 16-color palettes, background image/opacity, cursor style/blink rate, visual bell, font/size/line-height/cell width, scrollbar width, Option-as-Alt, OSC 52 clipboard access, OSC 8 and auto-detected plain-text clickable hyperlinks (`on_link` / `hovered_link` / `clicked_link`, Cmd+click on macOS / Ctrl+click elsewhere), custom `on_key` intercept hooks, custom `word_delimiters`, and scrollback depth via `cui_vterm_theme` and `cui_vterm(...)`:
 
 ```c
 #include <cui/cui_app.h>

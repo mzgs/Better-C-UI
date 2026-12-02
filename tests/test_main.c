@@ -7488,6 +7488,45 @@ static void test_terminal(void) {
     CHECK(!strcmp(g_clip, "hello world\nsecond line"));
     c.interrupted = false;
 
+    /* plain-text URL hover and Cmd/Ctrl+click (with ANSI colors and punctuation trimming) */
+    cui_input_key(ui, CUI_KEY_NONE, false, 0);
+    cui_terminal_clear(&t);
+    cui_terminal_write(&t, "See \x1b[34m(https://example.com/a_(b)).\x1b[0m and www.example.org/p\n", -1);
+    run(ui, build_tm, &c, 2);
+    float cw = cui_measure_text(ui, CUI_FONT_MONO, 13, "0", 1).width;
+    cui_input_mouse_move(ui, x0 + 10.5f * cw, y0 + lh * 0.5f);
+    run(ui, build_tm, &c, 1);
+    CHECK(c.r.hovered_link && !strcmp(c.r.hovered_link, "https://example.com/a_(b)"));
+    CHECK(c.r.link == NULL && cui_get_cursor(ui) == CUI_CURSOR_TEXT);
+    /* plain click without Primary does not open link */
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_tm, &c, 1);
+    CHECK(c.r.link == NULL);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_tm, &c, 1);
+    /* Primary+hover shows hand cursor and Primary+click reports r.link */
+    cui_input_key(ui, CUI_KEY_NONE, false, CUI_MOD_PRIMARY);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_tm, &c, 1);
+    CHECK(c.r.link && !strcmp(c.r.link, "https://example.com/a_(b)"));
+    CHECK(cui_get_cursor(ui) == CUI_CURSOR_HAND);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_tm, &c, 1);
+    /* www. link normalized to https:// */
+    cui_input_mouse_move(ui, x0 + 40.5f * cw, y0 + lh * 0.5f);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_tm, &c, 1);
+    CHECK(c.r.link && !strcmp(c.r.link, "https://www.example.org/p"));
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_input_key(ui, CUI_KEY_NONE, false, 0);
+    /* non-link text and empty tail do not match */
+    cui_input_mouse_move(ui, x0 + 1.5f * cw, y0 + lh * 0.5f);
+    run(ui, build_tm, &c, 1);
+    CHECK(c.r.hovered_link == NULL);
+    cui_input_mouse_move(ui, x0 + 70.0f * cw, y0 + lh * 0.5f);
+    run(ui, build_tm, &c, 1);
+    CHECK(c.r.hovered_link == NULL);
+
     /* many lines: only the rows in view are drawn */
     {
         static char big[4 << 20];

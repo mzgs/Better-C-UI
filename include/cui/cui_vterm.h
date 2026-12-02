@@ -60,7 +60,7 @@ typedef struct cui_vterm_desc {
     void (*on_title)(void *user, const char *title);
     void (*on_exit)(void *user, int exit_code);
     void (*on_clipboard)(void *user, const char *utf8); /* OSC 52 clipboard write; NULL uses OS clipboard when allow_osc52 is set */
-    void (*on_link)(void *user, const char *url);       /* OSC 8 hyperlink Primary+clicked */
+    void (*on_link)(void *user, const char *url);       /* OSC 8 or detected URL Primary+clicked */
 } cui_vterm_desc;
 
 /* Visual theme for the terminal widget. Any color with a == 0 falls back to
@@ -77,7 +77,7 @@ typedef struct cui_vterm_theme {
     cui_color focus_border;
     cui_color scrollbar;
     cui_color bell_flash;          /* visual bell overlay tint */
-    cui_color link_hover;          /* OSC 8 hovered hyperlink underline color */
+    cui_color link_hover;          /* hovered hyperlink underline color */
     cui_color palette[16];         /* ANSI 0..7 normal, 8..15 bright */
     bool bold_bright;              /* map SGR bold on colors 0..7 to bright 8..15 */
     float minimum_contrast;        /* 0..1 optional readability floor against cell bg (0 = off) */
@@ -141,8 +141,8 @@ typedef struct cui_vterm_result {
     int scrollback_count;
     int search_matches;
     int search_current;            /* 0-based active match index, or -1 */
-    const char *hovered_link;      /* OSC 8 URI under pointer (borrowed), or NULL */
-    const char *clicked_link;      /* OSC 8 URI Primary+clicked this frame (borrowed), or NULL */
+    const char *hovered_link;      /* OSC 8 or detected URL under pointer (borrowed), or NULL */
+    const char *clicked_link;      /* OSC 8 or detected URL Primary+clicked this frame (borrowed), or NULL */
 } cui_vterm_result;
 
 /* ---- Session lifecycle ---- */

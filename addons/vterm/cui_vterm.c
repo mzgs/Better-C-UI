@@ -118,6 +118,8 @@ struct cui_vterm_session {
     int64_t sb_total_pushed;    /* total lines ever pushed (gives monotonic line ids) */
     int scroll_offset;          /* 0 = live bottom, up to sb_count */
     float scroll_accum;         /* fractional trackpad scroll accumulator */
+    uint8_t *row_cont;          /* cached screen line continuation flags before libvterm scrolls them */
+    int row_cont_rows;
 
     /* selection (monotonic line ids) */
     bool selecting;
@@ -156,6 +158,10 @@ struct cui_vterm_session {
     size_t osc8_len;
     uint16_t hovered_link_id;
     bool hovered_link_active;   /* Primary modifier held over link */
+    bool hovered_url_valid;
+    int64_t hovered_url_start_line, hovered_url_end_line;
+    int hovered_url_start_col, hovered_url_end_col;
+    char hovered_url[2048];
     bool resizing;
 
     /* blink & visual bell timing */
@@ -322,6 +328,8 @@ static void cui__vt_links_free_all(cui_vterm_session *t) {
     t->link_cap = 0;
     t->active_link_id = 0;
     t->hovered_link_id = 0;
+    t->hovered_url_valid = false;
+    t->hovered_link_active = false;
     free(t->saved_link_grid);
     t->saved_link_grid = NULL;
     t->saved_link_rows = 0;
@@ -462,6 +470,20 @@ static int64_t cui__vt_view_top_line(const cui_vterm_session *t) {
     if (off < 0) off = 0;
     if (off > t->sb_count) off = t->sb_count;
     return cui__vt_screen_top_line_id(t) - (int64_t)off;
+}
+
+static void cui__vt_sync_row_cont(cui_vterm_session *t) {
+    if (!t || !t->state || t->rows <= 0) return;
+    if (!t->row_cont || t->row_cont_rows != t->rows) {
+        uint8_t *nc = (uint8_t *)realloc(t->row_cont, (size_t)t->rows);
+        if (!nc) return;
+        t->row_cont = nc;
+        t->row_cont_rows = t->rows;
+    }
+    for (int r = 0; r < t->rows; r++) {
+        const VTermLineInfo *li = vterm_state_get_lineinfo(t->state, r);
+        t->row_cont[r] = (li && li->continuation) ? 1 : 0;
+    }
 }
 
 static void cui__vt_sync_cursor(cui_vterm_session *t) {
@@ -621,6 +643,14 @@ static int cui__vt_on_osc(int command, VTermStringFragment frag, void *user) {
 
 static int cui__vt_on_damage(VTermRect rect, void *user) {
     cui_vterm_session *t = (cui_vterm_session *)user;
+    if (t->row_cont && !t->resizing) {
+        int r0 = rect.start_row < 0 ? 0 : rect.start_row;
+        int r1 = rect.end_row > t->row_cont_rows ? t->row_cont_rows : rect.end_row;
+        for (int r = r0; r < r1; r++) {
+            const VTermLineInfo *li = vterm_state_get_lineinfo(t->state, r);
+            t->row_cont[r] = (li && li->continuation) ? 1 : 0;
+        }
+    }
     if (t->link_grid && !t->resizing) {
         int r0 = rect.start_row < 0 ? 0 : rect.start_row;
         int r1 = rect.end_row > t->link_grid_rows ? t->link_grid_rows : rect.end_row;
@@ -670,6 +700,7 @@ static int cui__vt_on_moverect(VTermRect dest, VTermRect src, void *user) {
             }
         }
     }
+    if (t->row_cont && !t->resizing) cui__vt_sync_row_cont(t);
     if (t->search_query && *t->search_query) t->search_dirty = true;
     return 1;
 }
@@ -730,6 +761,7 @@ static int cui__vt_on_settermprop(VTermProp prop, VTermValue *val, void *user) {
                 t->saved_link_cols = 0;
             }
             t->alt_screen = entering;
+            cui__vt_sync_row_cont(t);
         }
         t->active_link_id = 0;
         if (t->alt_screen) {
@@ -811,8 +843,17 @@ static int cui__vt_on_sb_pushline(int cols, const VTermScreenCell *cells, void *
             }
         }
         t->sb[slot].cols = cols;
-        const VTermLineInfo *li = vterm_state_get_lineinfo(t->state, 0);
-        t->sb[slot].continuation = li && li->continuation;
+        /* libvterm shifts state->lineinfo before invoking sb_pushline, so read
+         * the continuation flag cached for row 0 prior to the scroll. */
+        if (t->row_cont && t->row_cont_rows > 0) {
+            t->sb[slot].continuation = t->row_cont[0] != 0;
+            if (t->row_cont_rows > 1) {
+                memmove(t->row_cont, t->row_cont + 1, (size_t)(t->row_cont_rows - 1));
+            }
+            t->row_cont[t->row_cont_rows - 1] = 0;
+        } else {
+            t->sb[slot].continuation = false;
+        }
     } else {
         t->sb[slot].cells = NULL;
         t->sb[slot].links = NULL;
@@ -856,6 +897,13 @@ static int cui__vt_on_sb_popline(int cols, VTermScreenCell *cells, void *user) {
             int ln = n < t->link_grid_cols ? n : t->link_grid_cols;
             memcpy(t->link_grid, line->links, (size_t)ln * sizeof(uint16_t));
         }
+    }
+
+    if (t->row_cont && t->row_cont_rows > 0) {
+        if (t->row_cont_rows > 1) {
+            memmove(t->row_cont + 1, t->row_cont, (size_t)(t->row_cont_rows - 1));
+        }
+        t->row_cont[0] = line->continuation ? 1 : 0;
     }
 
     free(line->cells);
@@ -1012,6 +1060,7 @@ cui_vterm_session *cui_vterm_create(const cui_vterm_desc *desc) {
     t->cursor_shape = VTERM_PROP_CURSORSHAPE_BLOCK;
     t->match_current = -1;
     vterm_screen_reset(t->screen, 1);
+    cui__vt_sync_row_cont(t);
     cui__vt_sync_cursor(t);
 
     cui__vt_save_desc(t, desc);
@@ -1031,6 +1080,7 @@ void cui_vterm_destroy(cui_vterm_session *t) {
     cui__vt_sb_free_all(t);
     cui__vt_links_free_all(t);
     free(t->link_grid);
+    free(t->row_cont);
     free(t->sb);
     free(t->saved_shell);
     free(t->saved_cwd);
@@ -1089,6 +1139,7 @@ bool cui_vterm_restart(cui_vterm_session *t, const cui_vterm_desc *desc) {
     t->cursor_visible = true;
     t->cursor_shape = VTERM_PROP_CURSORSHAPE_BLOCK;
     vterm_screen_reset(t->screen, 1);
+    cui__vt_sync_row_cont(t);
     cui__vt_sync_cursor(t);
     if (t->search_query && *t->search_query) t->search_dirty = true;
     return cui__vt_spawn_pty_from_saved(t);
@@ -1172,6 +1223,7 @@ void cui_vterm_resize(cui_vterm_session *t, int cols, int rows) {
     t->resizing = true;
     vterm_set_size(t->vt, rows, cols);
     t->resizing = false;
+    cui__vt_sync_row_cont(t);
     cui__vt_sync_cursor(t);
     if (t->pty) cui__vt_pty_resize(t->pty, cols, rows);
     if (t->scroll_offset > t->sb_count) t->scroll_offset = t->sb_count;
@@ -1187,12 +1239,15 @@ void cui_vterm_clear(cui_vterm_session *t, bool clear_scrollback) {
         cui__vt_links_clear_grid(t);
         t->active_link_id = 0;
         t->hovered_link_id = 0;
+        t->hovered_url_valid = false;
+        t->hovered_link_active = false;
     }
     t->osc8_len = 0;
     t->osc8_buf[0] = '\0';
     t->scroll_offset = 0;
     static const char seq[] = "\x1b[2J\x1b[H";
     vterm_input_write(t->vt, seq, sizeof(seq) - 1);
+    cui__vt_sync_row_cont(t);
     cui__vt_sync_cursor(t);
     t->has_sel = false;
     t->selecting = false;
@@ -1217,6 +1272,7 @@ void cui_vterm_reset(cui_vterm_session *t, bool hard) {
         t->selecting = false;
         if (t->search_query && *t->search_query) t->search_dirty = true;
     }
+    cui__vt_sync_row_cont(t);
     cui__vt_sync_cursor(t);
 }
 
@@ -2015,10 +2071,239 @@ static void cui__vt_expand_word(const cui_vterm_session *t, int64_t line, int co
     *c1 = b;
 }
 
+static bool cui__vt_ascii_alnum(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static bool cui__vt_prefix_ci(const char *s, int len, int pos, const char *prefix, int plen) {
+    if (pos + plen > len) return false;
+    for (int k = 0; k < plen; k++) {
+        unsigned char a = (unsigned char)s[pos + k];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if ((char)a != prefix[k]) return false;
+    }
+    return true;
+}
+
+static bool cui__vt_match_url(const char *s, int len, int start, int *end_out, bool *prepend_https_out) {
+    *prepend_https_out = false;
+    if (start > 0 && cui__vt_ascii_alnum((unsigned char)s[start - 1])) return false;
+
+    int pre = 0;
+    int kind = 0; /* 1 = http/https, 2 = www., 3 = mailto: */
+    if (cui__vt_prefix_ci(s, len, start, "https://", 8)) { pre = 8; kind = 1; }
+    else if (cui__vt_prefix_ci(s, len, start, "http://", 7)) { pre = 7; kind = 1; }
+    else if (cui__vt_prefix_ci(s, len, start, "mailto:", 7)) { pre = 7; kind = 3; }
+    else if (cui__vt_prefix_ci(s, len, start, "www.", 4)) {
+        if (start > 0) {
+            unsigned char prev = (unsigned char)s[start - 1];
+            if (prev == '.' || prev == '_' || prev == '-' || prev == '/' || prev == ':' || prev == '@') return false;
+        }
+        pre = 4;
+        kind = 2;
+        *prepend_https_out = true;
+    } else {
+        return false;
+    }
+
+    int e = start + pre;
+    while (e < len) {
+        unsigned char c = (unsigned char)s[e];
+        if (c < 0x80) {
+            if (c <= 0x20 || c >= 0x7F) break;
+            if (c == '<' || c == '>' || c == '"' || c == '`' ||
+                c == '{' || c == '}' || c == '|' || c == '^' || c == '\\') break;
+            e++;
+        } else {
+            uint32_t cp = 0;
+            int step = cui__vt_utf8_decode(s + e, len - e, &cp);
+            if (step <= 0 || cp < 0xA0u || cp == 0xFEFFu || cp == 0xFFFDu ||
+                (cp >= 0x2000u && cp <= 0x206Fu) ||
+                (cp >= 0x2500u && cp <= 0x259Fu) ||
+                (cp >= 0x3000u && cp <= 0x303Fu)) break;
+            e += step;
+        }
+    }
+
+    for (;;) {
+        if (e <= start + pre) break;
+        char last = s[e - 1];
+        if (last == '.' || last == ',' || last == ';' || last == ':' ||
+            last == '!' || last == '?' || last == '\'' || last == '*' || last == '~') {
+            e--;
+            continue;
+        }
+        if (last == ')' || last == ']') {
+            char open_ch = (last == ')') ? '(' : '[';
+            int open_n = 0, close_n = 0;
+            for (int k = start; k < e; k++) {
+                if (s[k] == open_ch) open_n++;
+                else if (s[k] == last) close_n++;
+            }
+            if (close_n > open_n) {
+                e--;
+                continue;
+            }
+        }
+        break;
+    }
+
+    if (e <= start + pre) return false;
+
+    if (kind == 1) {
+        unsigned char h0 = (unsigned char)s[start + pre];
+        if (!cui__vt_ascii_alnum(h0) && h0 != '[' && h0 < 0x80) return false;
+        if (h0 == '[') {
+            int host_end = start + pre + 1;
+            while (host_end < e && s[host_end] != '/' && s[host_end] != '?' && s[host_end] != '#') {
+                if (s[host_end] == ']') break;
+                host_end++;
+            }
+            if (host_end >= e || s[host_end] != ']' || host_end == start + pre + 1) return false;
+        }
+    } else if (kind == 2) {
+        unsigned char h0 = (unsigned char)s[start + pre];
+        if (!cui__vt_ascii_alnum(h0) && h0 < 0x80) return false;
+        int host_end = start + pre;
+        while (host_end < e && s[host_end] != '/' && s[host_end] != '?' && s[host_end] != '#' && s[host_end] != ':') {
+            host_end++;
+        }
+        bool has_dot = false;
+        for (int k = start + pre + 1; k + 1 < host_end; k++) {
+            if (s[k] == '.' && s[k - 1] != '.' && s[k + 1] != '.') { has_dot = true; break; }
+        }
+        if (!has_dot) return false;
+    } else if (kind == 3) {
+        int addr_end = start + pre;
+        while (addr_end < e && s[addr_end] != '?') addr_end++;
+        int at = -1;
+        for (int k = start + pre; k < addr_end; k++) {
+            if (s[k] == '/') return false;
+            if (s[k] == '@') {
+                if (at >= 0) return false;
+                at = k;
+            }
+        }
+        if (at <= start + pre || at + 1 >= addr_end) return false;
+        bool has_dot = false;
+        for (int k = at + 2; k + 1 < addr_end; k++) {
+            if (s[k] == '.' && s[k - 1] != '.' && s[k + 1] != '.') { has_dot = true; break; }
+        }
+        if (!has_dot) return false;
+    }
+
+    *end_out = e;
+    return true;
+}
+
+static bool cui__vt_detect_url_at(cui_vterm_session *t, int64_t abs_line, int col) {
+    VTermScreenCell hcell;
+    cui__vt_get_cell_abs(t, abs_line, col, &hcell);
+    if (hcell.chars[0] == 0 || hcell.chars[0] == ' ' || hcell.chars[0] == '\t') return false;
+
+    int64_t min_line = t->alt_screen ? cui__vt_screen_top_line_id(t) : cui__vt_oldest_line_id(t);
+    int64_t max_line = cui__vt_screen_top_line_id(t) + t->rows - 1;
+    if (abs_line < min_line || abs_line > max_line) return false;
+
+    int64_t first_line = abs_line;
+    int back_cells = 0;
+    while (first_line > min_line && back_cells < 1024 && cui__vt_line_continuation_abs(t, first_line)) {
+        int prev_cols = cui__vt_line_cols_abs(t, first_line - 1);
+        if (prev_cols <= 0 || back_cells + prev_cols > 1024) break;
+        first_line--;
+        back_cells += prev_cols;
+    }
+
+    int64_t last_line = abs_line;
+    int fwd_cells = 0;
+    while (last_line < max_line && fwd_cells < 1024 && cui__vt_line_continuation_abs(t, last_line + 1)) {
+        int next_cols = cui__vt_line_cols_abs(t, last_line + 1);
+        if (next_cols <= 0 || fwd_cells + next_cols > 1024) break;
+        last_line++;
+        fwd_cells += next_cols;
+    }
+
+    char buf[4096];
+    uint16_t byte_row[4096];
+    uint16_t byte_col[4096];
+    int len = 0;
+    int target_byte = -1;
+
+    for (int64_t l = first_line; l <= last_line; l++) {
+        uint16_t roff = (uint16_t)(l - first_line);
+        int max_c = cui__vt_line_cols_abs(t, l);
+        for (int c = 0; c < max_c; c++) {
+            VTermScreenCell cell;
+            cui__vt_get_cell_abs(t, l, c, &cell);
+            if (cell.chars[0] == 0xFFFFFFFFu) continue;
+            int w = cell.width > 0 ? cell.width : 1;
+            char tmp[32];
+            int tn = 0;
+            if (cui__vt_get_link_abs(t, l, c) != 0 || cell.chars[0] == 0) {
+                tmp[tn++] = ' ';
+            } else {
+                for (int k = 0; k < VTERM_MAX_CHARS_PER_CELL && cell.chars[k] != 0; k++) {
+                    char u[4];
+                    int un = cui__vt_utf8_encode(cell.chars[k], u);
+                    if (tn + un < (int)sizeof(tmp)) {
+                        memcpy(tmp + tn, u, (size_t)un);
+                        tn += un;
+                    }
+                }
+                if (tn == 0) tmp[tn++] = ' ';
+            }
+            if (len + tn >= (int)sizeof(buf) - 1) goto scan;
+            if (l == abs_line && col >= c && col < c + w) target_byte = len;
+            for (int b = 0; b < tn; b++) {
+                buf[len] = tmp[b];
+                byte_row[len] = roff;
+                byte_col[len] = (uint16_t)c;
+                len++;
+            }
+        }
+    }
+
+scan:
+    if (target_byte < 0 || target_byte >= len) return false;
+    buf[len] = '\0';
+
+    int i = 0;
+    while (i < len && i <= target_byte) {
+        int end = i;
+        bool prepend_https = false;
+        if (cui__vt_match_url(buf, len, i, &end, &prepend_https)) {
+            if (target_byte >= i && target_byte < end) {
+                size_t prefix_len = prepend_https ? 8 : 0;
+                size_t url_len = (size_t)(end - i);
+                if (prefix_len + url_len >= sizeof(t->hovered_url)) return false;
+                if (prepend_https) memcpy(t->hovered_url, "https://", 8);
+                memcpy(t->hovered_url + prefix_len, buf + i, url_len);
+                t->hovered_url[prefix_len + url_len] = '\0';
+
+                t->hovered_url_start_line = first_line + (int64_t)byte_row[i];
+                t->hovered_url_start_col = (int)byte_col[i];
+                t->hovered_url_end_line = first_line + (int64_t)byte_row[end - 1];
+                int end_col = (int)byte_col[end - 1];
+                VTermScreenCell ecell;
+                cui__vt_get_cell_abs(t, t->hovered_url_end_line, end_col, &ecell);
+                if (ecell.width > 1) end_col += ecell.width - 1;
+                t->hovered_url_end_col = end_col;
+                t->hovered_url_valid = true;
+                return true;
+            }
+            i = end;
+        } else {
+            i++;
+        }
+    }
+    return false;
+}
+
 static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vterm_opts *o,
                                  const cui_canvas_state *cs, float pad_x, float pad_y,
                                  float cell_w, float cell_h, cui_vterm_result *res) {
     t->hovered_link_id = 0;
+    t->hovered_url_valid = false;
     t->hovered_link_active = false;
     cui_rect r = cs->rect;
     if (r.w <= 0 || r.h <= 0 || cell_w <= 0 || cell_h <= 0) return;
@@ -2071,8 +2356,11 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
         }
     }
 
-    int col = (int)floorf((cs->mouse.x - pad_x) / cell_w);
-    int row = (int)floorf((cs->mouse.y - pad_y) / cell_h);
+    int raw_col = (int)floorf((cs->mouse.x - pad_x) / cell_w);
+    int raw_row = (int)floorf((cs->mouse.y - pad_y) / cell_h);
+    bool in_grid = raw_col >= 0 && raw_col < t->cols && raw_row >= 0 && raw_row < t->rows;
+    int col = raw_col;
+    int row = raw_row;
     if (col < 0) col = 0;
     if (col >= t->cols) col = t->cols - 1;
     if (row < 0) row = 0;
@@ -2080,22 +2368,25 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
 
     int64_t abs_line = cui__vt_view_top_line(t) + row;
 
-    /* OSC 8 hyperlink hover & Primary+click */
-    if (cs->hovered && !(show_bar && mp.x >= bar_zone_x)) {
+    /* Hyperlink hover & Primary+click (OSC 8 first, then detected plain-text URLs) */
+    if (cs->hovered && in_grid && !t->selecting && !t->dragging_bar && !(show_bar && mp.x >= bar_zone_x)) {
+        const char *url = NULL;
         uint16_t lid = cui__vt_get_link_abs(t, abs_line, col);
         if (lid != 0) {
-            const char *url = cui__vt_link_url(t, lid);
-            if (url) {
-                t->hovered_link_id = lid;
-                t->hovered_link_active = primary;
-                res->hovered_link = url;
-                if (primary) {
-                    cui_set_cursor(ui, CUI_CURSOR_HAND);
-                    if (cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
-                        res->clicked_link = url;
-                        if (t->on_link) t->on_link(t->user, url);
-                        return;
-                    }
+            url = cui__vt_link_url(t, lid);
+            if (url) t->hovered_link_id = lid;
+        } else if (cui__vt_detect_url_at(t, abs_line, col)) {
+            url = t->hovered_url;
+        }
+        if (url) {
+            t->hovered_link_active = primary;
+            res->hovered_link = url;
+            if (primary) {
+                cui_set_cursor(ui, CUI_CURSOR_HAND);
+                if (cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
+                    res->clicked_link = url;
+                    if (t->on_link) t->on_link(t->user, url);
+                    return;
                 }
             }
         }
@@ -2579,13 +2870,20 @@ static void cui__vt_paint(cui_ctx *ui, cui_rect r, void *user) {
             if (cell.attrs.strike && !cell.attrs.conceal) {
                 cui_draw_rect(ui, (cui_rect){ cx, ry + ch * 0.5f, cell_px_w, 1.0f }, CUI_CORNERS(0), fg);
             }
+            bool is_hovered_link = false;
             if (t->hovered_link_id != 0) {
-                uint16_t clid = cui__vt_get_link_abs(t, line, col);
-                if (clid == t->hovered_link_id) {
-                    cui_color lc = t->hovered_link_active ? th->link_hover : cui_alpha(th->link_hover, 0.55f);
-                    cui_draw_rect(ui, (cui_rect){ cx, ry + ch - 2.0f, cell_px_w, t->hovered_link_active ? 1.5f : 1.0f },
-                                  CUI_CORNERS(0), lc);
-                }
+                is_hovered_link = cui__vt_get_link_abs(t, line, col) == t->hovered_link_id;
+            } else if (t->hovered_url_valid) {
+                bool after_start = (line > t->hovered_url_start_line) ||
+                                   (line == t->hovered_url_start_line && col >= t->hovered_url_start_col);
+                bool before_end = (line < t->hovered_url_end_line) ||
+                                  (line == t->hovered_url_end_line && col <= t->hovered_url_end_col);
+                is_hovered_link = after_start && before_end;
+            }
+            if (is_hovered_link) {
+                cui_color lc = t->hovered_link_active ? th->link_hover : cui_alpha(th->link_hover, 0.55f);
+                cui_draw_rect(ui, (cui_rect){ cx, ry + ch - 2.0f, cell_px_w, t->hovered_link_active ? 1.5f : 1.0f },
+                              CUI_CORNERS(0), lc);
             }
         }
     }
@@ -2770,6 +3068,10 @@ cui_vterm_result cui_vterm_ex(cui_ctx *ui, const char *id, cui_vterm_session *t,
             cui_claim_text_input(ui, cs.id, !opts->read_only, caret);
             cui__vt_handle_keyboard(ui, t, opts);
         }
+    } else {
+        t->hovered_link_id = 0;
+        t->hovered_url_valid = false;
+        t->hovered_link_active = false;
     }
 
     /* Visual bell animation */

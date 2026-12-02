@@ -247,7 +247,8 @@ typedef struct {
     const cui_terminal_buffer *t;   /* read during the paint only (the lines in view are unchanged until then) */
     double top; int cols; float cw, lh, size;
     bool has_sel; cui__tm_pos s0, s1;
-    cui_color fg, sel, bar;
+    bool has_link, link_active; uint64_t link_line; uint32_t link_c0, link_c1;
+    cui_color fg, sel, bar, link_col;
     float bar_t; double rows_total;
     cui_id wheel;
 } cui__tm_paint;
@@ -367,6 +368,16 @@ static void cui__paint_terminal(cui_ctx *ui, cui_node *n, void *data) {
             }
             col += taken; i = j;
         }
+        if (p->has_link && no == p->link_line) {
+            uint32_t c0 = p->link_c0, c1 = CUI_MIN(p->link_c1, L->cols);
+            for (uint32_t c = c0; c < c1;) {
+                uint32_t rowi = c / (uint32_t)p->cols, end = CUI_MIN(c1, (rowi + 1) * (uint32_t)p->cols);
+                float sy = y + rowi * p->lh;
+                if (sy <= r.y + r.h && sy + p->lh >= r.y)
+                    cui_draw_rect(ui, (cui_rect){ x0 + (c % (uint32_t)p->cols) * p->cw, sy + p->lh - 3, (end - c) * p->cw, p->link_active ? 1.5f : 1.0f }, CUI_CORNERS(0), p->link_col);
+                c = end;
+            }
+        }
         y += nrows * p->lh;
     }
     cui_pop_clip(ui);
@@ -400,6 +411,171 @@ static size_t cui__tm_copy_line(const cui_terminal_buffer *t, int li, uint32_t c
     return n;
 }
 
+static bool cui__tm_ascii_alnum(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static bool cui__tm_prefix_ci(const char *s, int len, int pos, const char *prefix, int plen) {
+    if (pos + plen > len) return false;
+    for (int k = 0; k < plen; k++) {
+        if (cui__ascii_lower((unsigned char)s[pos + k]) != (unsigned char)prefix[k]) return false;
+    }
+    return true;
+}
+
+static bool cui__tm_match_url(const char *s, int len, int start, int *end_out, bool *prepend_https_out) {
+    *prepend_https_out = false;
+    if (start > 0 && cui__tm_ascii_alnum((unsigned char)s[start - 1])) return false;
+
+    int pre = 0, kind = 0;
+    if (cui__tm_prefix_ci(s, len, start, "https://", 8)) { pre = 8; kind = 1; }
+    else if (cui__tm_prefix_ci(s, len, start, "http://", 7)) { pre = 7; kind = 1; }
+    else if (cui__tm_prefix_ci(s, len, start, "mailto:", 7)) { pre = 7; kind = 3; }
+    else if (cui__tm_prefix_ci(s, len, start, "www.", 4)) {
+        if (start > 0) {
+            unsigned char prev = (unsigned char)s[start - 1];
+            if (prev == '.' || prev == '_' || prev == '-' || prev == '/' || prev == ':' || prev == '@') return false;
+        }
+        pre = 4; kind = 2; *prepend_https_out = true;
+    } else return false;
+
+    int e = start + pre;
+    while (e < len) {
+        unsigned char c = (unsigned char)s[e];
+        if (c < 0x80) {
+            if (c <= 0x20 || c >= 0x7F) break;
+            if (c == '<' || c == '>' || c == '"' || c == '`' ||
+                c == '{' || c == '}' || c == '|' || c == '^' || c == '\\') break;
+            e++;
+        } else {
+            uint32_t cp = 0;
+            int step = cui__utf8_decode(s + e, len - e, &cp);
+            if (step <= 0 || cp < 0xA0u || cp == 0xFEFFu || cp == 0xFFFDu ||
+                (cp >= 0x2000u && cp <= 0x206Fu) ||
+                (cp >= 0x2500u && cp <= 0x259Fu) ||
+                (cp >= 0x3000u && cp <= 0x303Fu)) break;
+            e += step;
+        }
+    }
+
+    for (;;) {
+        if (e <= start + pre) break;
+        char last = s[e - 1];
+        if (last == '.' || last == ',' || last == ';' || last == ':' ||
+            last == '!' || last == '?' || last == '\'' || last == '*' || last == '~') {
+            e--; continue;
+        }
+        if (last == ')' || last == ']') {
+            char open_ch = last == ')' ? '(' : '[';
+            int open_n = 0, close_n = 0;
+            for (int k = start; k < e; k++) {
+                if (s[k] == open_ch) open_n++;
+                else if (s[k] == last) close_n++;
+            }
+            if (close_n > open_n) { e--; continue; }
+        }
+        break;
+    }
+
+    if (e <= start + pre) return false;
+
+    if (kind == 1) {
+        unsigned char h0 = (unsigned char)s[start + pre];
+        if (!cui__tm_ascii_alnum(h0) && h0 != '[' && h0 < 0x80) return false;
+        if (h0 == '[') {
+            int host_end = start + pre + 1;
+            while (host_end < e && s[host_end] != '/' && s[host_end] != '?' && s[host_end] != '#') {
+                if (s[host_end] == ']') break;
+                host_end++;
+            }
+            if (host_end >= e || s[host_end] != ']' || host_end == start + pre + 1) return false;
+        }
+    } else if (kind == 2) {
+        unsigned char h0 = (unsigned char)s[start + pre];
+        if (!cui__tm_ascii_alnum(h0) && h0 < 0x80) return false;
+        int host_end = start + pre;
+        while (host_end < e && s[host_end] != '/' && s[host_end] != '?' && s[host_end] != '#' && s[host_end] != ':') host_end++;
+        bool has_dot = false;
+        for (int k = start + pre + 1; k + 1 < host_end; k++)
+            if (s[k] == '.' && s[k - 1] != '.' && s[k + 1] != '.') { has_dot = true; break; }
+        if (!has_dot) return false;
+    } else if (kind == 3) {
+        int addr_end = start + pre;
+        while (addr_end < e && s[addr_end] != '?') addr_end++;
+        int at = -1;
+        for (int k = start + pre; k < addr_end; k++) {
+            if (s[k] == '/') return false;
+            if (s[k] == '@') { if (at >= 0) return false; at = k; }
+        }
+        if (at <= start + pre || at + 1 >= addr_end) return false;
+        bool has_dot = false;
+        for (int k = at + 2; k + 1 < addr_end; k++)
+            if (s[k] == '.' && s[k - 1] != '.' && s[k + 1] != '.') { has_dot = true; break; }
+        if (!has_dot) return false;
+    }
+
+    *end_out = e;
+    return true;
+}
+
+static const char *cui__tm_detect_url(cui_ctx *ui, const cui_terminal_buffer *t, int li, uint32_t target_col,
+                                      uint32_t *c0_out, uint32_t *c1_out) {
+    const cui_terminal_line *L = cui__tm_line(t, li);
+    if (!L->len || target_col >= L->cols) return NULL;
+    uint32_t win_c0 = target_col > 1024 ? target_col - 1024 : 0;
+    uint32_t win_c1 = target_col + 1024;
+
+    char buf[4096];
+    uint16_t byte_coff[4096];
+    int len = 0, target_byte = -1;
+    const char *s = t->text + L->offset;
+    uint32_t col = 0;
+
+    for (uint32_t i = 0; i < L->len && col < win_c1;) {
+        if ((unsigned char)s[i] == 0x1b) {
+            uint32_t j = i + 1;
+            while (j < L->len && !((unsigned char)s[j] >= 0x40 && (unsigned char)s[j] <= 0x7e && j > i + 1)) j++;
+            i = j + 1;
+            continue;
+        }
+        uint32_t e = i + 1;
+        while (e < L->len && ((unsigned char)s[e] & 0xC0) == 0x80) e++;
+        if (col >= win_c0) {
+            int tn = (int)(e - i);
+            if (col == target_col && (s[i] == ' ' || s[i] == '\t')) return NULL;
+            if (len + tn >= (int)sizeof(buf) - 1) break;
+            if (col == target_col) target_byte = len;
+            for (int b = 0; b < tn; b++) {
+                buf[len] = s[i + (uint32_t)b];
+                byte_coff[len] = (uint16_t)(col - win_c0);
+                len++;
+            }
+        }
+        col++; i = e;
+    }
+    if (target_byte < 0 || target_byte >= len) return NULL;
+    buf[len] = '\0';
+
+    int i = 0;
+    while (i < len && i <= target_byte) {
+        int end = i;
+        bool prepend_https = false;
+        if (cui__tm_match_url(buf, len, i, &end, &prepend_https)) {
+            if (target_byte >= i && target_byte < end) {
+                *c0_out = win_c0 + byte_coff[i];
+                *c1_out = win_c0 + byte_coff[end - 1] + 1;
+                return prepend_https
+                    ? cui__frame_printf(ui, "https://%.*s", end - i, buf + i)
+                    : cui__frame_strdup(ui, buf + i, end - i);
+            }
+            i = end;
+        } else {
+            i++;
+        }
+    }
+    return NULL;
+}
+
 static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str, cui_terminal_buffer *t, const cui_terminal_opts *o);
 
 /* left to right in any interface: see cui__keep_ltr */
@@ -414,7 +590,8 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
     cui_terminal_opts d;
     memset(&d, 0, sizeof d);
     if (!o) o = &d;
-    cui_terminal_result res = { NULL, false };
+    cui_terminal_result res;
+    memset(&res, 0, sizeof res);
     cui_id id = cui_make_id(ui, id_str ? id_str : "terminal");
     cui_id vid = id ^ 0x7E2Du, wid = id ^ 0x7E2Eu;
     cui_id fid = cui__hash_str("#term-input", id);
@@ -444,9 +621,11 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
     /* the pointer as a text position */
     cui__tm_pos at = { 0, 0 };
     bool at_ok = false;
+    int hover_li = -1;
+    uint32_t hover_col = 0;
     if (ok && pr.w > 0) {
-        double rr = st->top + (ui->my - pr.y - 6) / lh;
-        if (rr < 0) rr = 0;
+        double raw_rr = st->top + (ui->my - pr.y - 6) / lh;
+        double rr = raw_rr < 0 ? 0 : raw_rr;
         double row = 0;
         int li = 0;
         while (li < t->count - 1) {
@@ -454,6 +633,7 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
             if (row + nr > rr) break;
             row += nr; li++;
         }
+        int nr = cui__tm_rows(cui__tm_line(t, li)->cols, cols);
         int sub = (int)(rr - row);
         long cc = (long)floorf((ui->mx - pr.x - 10) / cw + 0.5f);
         cc = CUI_CLAMP(cc, 0, cols);
@@ -461,8 +641,37 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
         col = CUI_MIN(col, cui__tm_line(t, li)->cols);
         at = (cui__tm_pos){ t->total - (uint64_t)t->count + (uint64_t)li, col };
         at_ok = true;
+        float first_y = pr.y + 6 + (float)(floor(st->top) - st->top) * lh;
+        float clip_top = first_y < pr.y + 6 - 0.5f ? first_y + lh : pr.y + 3;
+        if (vr.hovered && !st->selecting && raw_rr >= 0 && sub >= 0 && sub < nr &&
+            ui->my >= clip_top && ui->my < pr.y + pr.h - 3) {
+            long cell_cc = (long)floorf((ui->mx - pr.x - 10) / cw);
+            if (cell_cc >= 0 && cell_cc < cols) {
+                uint32_t cell_col = (uint32_t)(sub * cols + cell_cc);
+                if (cell_col < cui__tm_line(t, li)->cols) {
+                    hover_li = li;
+                    hover_col = cell_col;
+                }
+            }
+        }
     }
-    if (vr.active && ui->mpressed[0] && at_ok) { st->a = st->b = at; st->selecting = true; st->has_sel = false; st->press_x = ui->mx; st->press_y = ui->my; }
+    bool primary = (ui->mods & CUI_MOD_PRIMARY) != 0;
+    const char *hover_url = NULL;
+    uint64_t link_line = 0;
+    uint32_t link_c0 = 0, link_c1 = 0;
+    if (hover_li >= 0) {
+        hover_url = cui__tm_detect_url(ui, t, hover_li, hover_col, &link_c0, &link_c1);
+        if (hover_url) {
+            link_line = t->total - (uint64_t)t->count + (uint64_t)hover_li;
+            res.hovered_link = hover_url;
+        }
+    }
+    bool link_click = false;
+    if (hover_url && primary && vr.active && ui->mpressed[0]) {
+        res.link = hover_url;
+        link_click = true;
+    }
+    if (!link_click && vr.active && ui->mpressed[0] && at_ok) { st->a = st->b = at; st->selecting = true; st->has_sel = false; st->press_x = ui->mx; st->press_y = ui->my; }
     if (st->selecting && ui->mdown[0] && at_ok) {
         st->b = at;
         if (fabsf(ui->mx - st->press_x) + fabsf(ui->my - st->press_y) > 3) st->has_sel = true;
@@ -474,7 +683,7 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
         st->selecting = false;
         ui->focus = o->no_input ? vid : fid;   /* keys reach the terminal; a click on the output types at the prompt */
     }
-    if (vr.hovered) cui__set_cursor(ui, CUI_CURSOR_TEXT);
+    if (vr.hovered) cui__set_cursor(ui, (hover_url && primary) ? CUI_CURSOR_HAND : CUI_CURSOR_TEXT);
     cui__tm_pos s0 = st->a, s1 = st->b;
     if (s1.line < s0.line || (s1.line == s0.line && s1.col < s0.col)) { cui__tm_pos tmp = s0; s0 = s1; s1 = tmp; }
     /* the copy shortcut copies a selection; Ctrl+C without one interrupts; Ctrl+L clears */
@@ -541,8 +750,10 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
     memset(p, 0, sizeof *p);
     p->t = ok ? t : NULL; p->top = st->top; p->cols = cols; p->cw = cw; p->lh = lh; p->size = size;
     p->has_sel = st->has_sel; p->s0 = s0; p->s1 = s1;
+    p->has_link = hover_url != NULL; p->link_active = primary; p->link_line = link_line; p->link_c0 = link_c0; p->link_c1 = link_c1;
     p->fg = CUI_C(ui, FOREGROUND);
     p->sel = cui_alpha(cui__emphasis(ui), ui->mode == CUI_THEME_DARK ? 0.3f : 0.18f);
+    p->link_col = primary ? cui__emphasis(ui) : cui_alpha(cui__emphasis(ui), 0.55f);
     p->bar = CUI_C(ui, BORDER_STRONG); p->bar_t = vr.hovered || !st->follow ? 1 : 0; p->rows_total = rows_total;
     p->wheel = wid;
     ui->nodes[v].paint = cui__paint_terminal;
