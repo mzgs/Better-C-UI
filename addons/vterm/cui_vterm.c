@@ -157,11 +157,13 @@ struct cui_vterm_session {
     char osc8_buf[2048];
     size_t osc8_len;
     uint16_t hovered_link_id;
-    bool hovered_link_active;   /* Primary modifier held over link */
     bool hovered_url_valid;
     int64_t hovered_url_start_line, hovered_url_end_line;
     int hovered_url_start_col, hovered_url_end_col;
     char hovered_url[2048];
+    bool link_pending;
+    float link_press_x, link_press_y;
+    char link_pending_url[2048];
     bool resizing;
 
     /* blink & visual bell timing */
@@ -329,7 +331,7 @@ static void cui__vt_links_free_all(cui_vterm_session *t) {
     t->active_link_id = 0;
     t->hovered_link_id = 0;
     t->hovered_url_valid = false;
-    t->hovered_link_active = false;
+    t->link_pending = false;
     free(t->saved_link_grid);
     t->saved_link_grid = NULL;
     t->saved_link_rows = 0;
@@ -1240,7 +1242,7 @@ void cui_vterm_clear(cui_vterm_session *t, bool clear_scrollback) {
         t->active_link_id = 0;
         t->hovered_link_id = 0;
         t->hovered_url_valid = false;
-        t->hovered_link_active = false;
+        t->link_pending = false;
     }
     t->osc8_len = 0;
     t->osc8_buf[0] = '\0';
@@ -2304,14 +2306,15 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
                                  float cell_w, float cell_h, cui_vterm_result *res) {
     t->hovered_link_id = 0;
     t->hovered_url_valid = false;
-    t->hovered_link_active = false;
     cui_rect r = cs->rect;
-    if (r.w <= 0 || r.h <= 0 || cell_w <= 0 || cell_h <= 0) return;
+    if (r.w <= 0 || r.h <= 0 || cell_w <= 0 || cell_h <= 0) {
+        t->link_pending = false;
+        return;
+    }
 
     int mods = cui_key_mods(ui);
     bool shift = (mods & CUI_MOD_SHIFT) != 0;
     bool alt = (mods & CUI_MOD_ALT) != 0;
-    bool primary = (mods & CUI_MOD_PRIMARY) != 0;
     VTermModifier vmod = cui__vt_vmods(mods);
 
     bool show_bar = !o->no_scrollbar && !t->alt_screen && t->sb_count > 0 && r.h > 32.0f;
@@ -2337,6 +2340,7 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
 
         if (!t->dragging_bar && cs->hovered && mp.x >= bar_zone_x && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
             t->dragging_bar = true;
+            t->link_pending = false;
             if (mp.y >= thumb_y && mp.y <= thumb_y + thumb_h) t->bar_grab_offset = mp.y - thumb_y;
             else t->bar_grab_offset = thumb_h * 0.5f;
         }
@@ -2367,10 +2371,12 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
     if (row >= t->rows) row = t->rows - 1;
 
     int64_t abs_line = cui__vt_view_top_line(t) + row;
+    bool app_mouse = !o->read_only && t->mouse_mode != VTERM_PROP_MOUSE_NONE && !shift;
 
-    /* Hyperlink hover & Primary+click (OSC 8 first, then detected plain-text URLs) */
-    if (cs->hovered && in_grid && !t->selecting && !t->dragging_bar && !(show_bar && mp.x >= bar_zone_x)) {
-        const char *url = NULL;
+    /* Hyperlink hover & direct click (OSC 8 first, then detected plain-text URLs).
+     * Activates on left release without dragging so drag-selecting across a link still works. */
+    const char *url = NULL;
+    if (cs->hovered && in_grid && (!t->selecting || t->link_pending) && !t->dragging_bar && !(show_bar && mp.x >= bar_zone_x)) {
         uint16_t lid = cui__vt_get_link_abs(t, abs_line, col);
         if (lid != 0) {
             url = cui__vt_link_url(t, lid);
@@ -2378,24 +2384,46 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
         } else if (cui__vt_detect_url_at(t, abs_line, col)) {
             url = t->hovered_url;
         }
-        if (url) {
-            t->hovered_link_active = primary;
-            res->hovered_link = url;
-            if (primary) {
+        if (url) res->hovered_link = url;
+    }
+
+    if (cs->hovered && url && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
+        int clicks = cui_mouse_clicks(ui);
+        if (clicks <= 1 && !alt) {
+            t->link_pending = true;
+            t->link_press_x = mp.x;
+            t->link_press_y = mp.y;
+            snprintf(t->link_pending_url, sizeof t->link_pending_url, "%s", url);
+        } else {
+            t->link_pending = false;
+        }
+    }
+
+    if (t->link_pending) {
+        float drag_dist = fabsf(mp.x - t->link_press_x) + fabsf(mp.y - t->link_press_y);
+        if (cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
+            if (drag_dist > 3.0f) {
+                t->link_pending = false;
+                t->hovered_link_id = 0;
+                t->hovered_url_valid = false;
+                res->hovered_link = NULL;
+                url = NULL;
+            }
+        } else {
+            t->link_pending = false;
+            if (cs->hovered && url && strcmp(url, t->link_pending_url) == 0 && drag_dist <= 3.0f) {
+                t->selecting = false;
+                t->has_sel = false;
+                res->clicked_link = url;
+                if (t->on_link) t->on_link(t->user, url);
                 cui_set_cursor(ui, CUI_CURSOR_HAND);
-                if (cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
-                    res->clicked_link = url;
-                    if (t->on_link) t->on_link(t->user, url);
-                    return;
-                }
+                return;
             }
         }
     }
 
-    bool app_mouse = !o->read_only && t->mouse_mode != VTERM_PROP_MOUSE_NONE && !shift;
-
-    if (cs->hovered && !(show_bar && mp.x >= bar_zone_x) && !t->hovered_link_active) {
-        cui_set_cursor(ui, app_mouse ? CUI_CURSOR_ARROW : CUI_CURSOR_TEXT);
+    if (cs->hovered && !(show_bar && mp.x >= bar_zone_x)) {
+        cui_set_cursor(ui, url ? CUI_CURSOR_HAND : (app_mouse ? CUI_CURSOR_ARROW : CUI_CURSOR_TEXT));
     }
 
     /* Wheel handling */
@@ -2428,6 +2456,7 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
 
     /* Forward mouse events to terminal app when tracking is enabled (and Shift isn't held) */
     if (app_mouse) {
+        if (t->link_pending) return;
         bool moved = (row != t->last_mouse_row || col != t->last_mouse_col);
         if (moved && cs->hovered) {
             if (t->mouse_mode == VTERM_PROP_MOUSE_MOVE ||
@@ -2531,7 +2560,7 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
                     t->sel_end_col = w0;
                 }
             } else {
-                if (abs_line != t->sel_anchor_line || col != t->sel_anchor_col) t->has_sel = true;
+                if (!t->link_pending && (abs_line != t->sel_anchor_line || col != t->sel_anchor_col)) t->has_sel = true;
                 t->sel_end_line = abs_line;
                 t->sel_end_col = col;
             }
@@ -2881,9 +2910,8 @@ static void cui__vt_paint(cui_ctx *ui, cui_rect r, void *user) {
                 is_hovered_link = after_start && before_end;
             }
             if (is_hovered_link) {
-                cui_color lc = t->hovered_link_active ? th->link_hover : cui_alpha(th->link_hover, 0.55f);
-                cui_draw_rect(ui, (cui_rect){ cx, ry + ch - 2.0f, cell_px_w, t->hovered_link_active ? 1.5f : 1.0f },
-                              CUI_CORNERS(0), lc);
+                cui_draw_rect(ui, (cui_rect){ cx, ry + ch - 2.0f, cell_px_w, 1.5f },
+                              CUI_CORNERS(0), th->link_hover);
             }
         }
     }
@@ -3071,7 +3099,7 @@ cui_vterm_result cui_vterm_ex(cui_ctx *ui, const char *id, cui_vterm_session *t,
     } else {
         t->hovered_link_id = 0;
         t->hovered_url_valid = false;
-        t->hovered_link_active = false;
+        t->link_pending = false;
     }
 
     /* Visual bell animation */

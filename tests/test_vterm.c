@@ -386,19 +386,21 @@ static void test_vterm_customization_links_dialog_drops(void) {
     cui_end_frame(ui);
     CHECK(sink.intercepted_keys == 1 && sink.out_len == 0, "on_key intercepted Ctrl+K");
 
-    /* OSC 8 hyperlink hover & Primary+click */
+    /* OSC 8 hyperlink hover & direct click (no modifier required) */
     cui_input_mouse_move(ui, 20.0f, 16.0f);
-    cui_input_key(ui, CUI_KEY_NONE, false, CUI_MOD_PRIMARY);
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
     cui_begin_frame(ui, 1.0f / 60.0f);
     cui_vterm_result r = cui_vterm(ui, "vt2", t);
     CHECK(r.hovered_link && strcmp(r.hovered_link, "https://better-c-ui.dev") == 0, "OSC 8 hovered_link reported");
-    CHECK(r.clicked_link && strcmp(r.clicked_link, "https://better-c-ui.dev") == 0, "OSC 8 clicked_link reported");
-    CHECK(sink.links == 1 && strcmp(sink.link, "https://better-c-ui.dev") == 0, "on_link callback invoked");
-    CHECK(cui_get_cursor(ui) == CUI_CURSOR_HAND, "Primary+hover over OSC 8 link sets hand cursor");
+    CHECK(r.clicked_link == NULL, "OSC 8 link waits for release before opening");
+    CHECK(cui_get_cursor(ui) == CUI_CURSOR_HAND, "hover over OSC 8 link sets hand cursor");
     cui_end_frame(ui);
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
-    cui_input_key(ui, CUI_KEY_NONE, false, 0);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt2", t);
+    CHECK(r.clicked_link && strcmp(r.clicked_link, "https://better-c-ui.dev") == 0, "OSC 8 clicked_link reported on release");
+    CHECK(sink.links == 1 && strcmp(sink.link, "https://better-c-ui.dev") == 0, "on_link callback invoked");
+    cui_end_frame(ui);
 
     /* File drop is pasted shell-quoted AND claimed so app doesn't also process it */
     sink.out_len = 0;
@@ -648,7 +650,7 @@ static void test_vterm_plain_text_links(void) {
     cui_vterm_clear(t, true);
     cui_vterm_feed(t, lines, strlen(lines));
 
-    /* 1. Plain hover over balanced-paren URL without Primary */
+    /* 1. Plain hover over balanced-paren URL sets hovered_link and hand cursor without modifiers */
     float x_wiki = pad_x + 12.5f * cw;
     float y_row0 = pad_y + 0.5f * ch;
     cui_input_mouse_move(ui, x_wiki, y_row0);
@@ -657,45 +659,57 @@ static void test_vterm_plain_text_links(void) {
     CHECK(r.hovered_link && strcmp(r.hovered_link, "https://en.wikipedia.org/wiki/C_(lang)") == 0,
           "plain-text URL with balanced parens detected on hover");
     CHECK(r.clicked_link == NULL, "hover alone does not click link");
-    CHECK(cui_get_cursor(ui) == CUI_CURSOR_TEXT, "plain hover keeps text cursor");
+    CHECK(cui_get_cursor(ui) == CUI_CURSOR_HAND, "hover over plain-text URL sets hand cursor");
     cui_end_frame(ui);
 
-    /* 2. Plain click without Primary does NOT activate link */
+    /* 2. Plain click (no Cmd/Ctrl) opens plain-text URL on release and leaves no selection */
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
     cui_begin_frame(ui, 1.0f / 60.0f);
     r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
-    CHECK(r.clicked_link == NULL && sink.links == 0, "click without Primary does not open link");
+    CHECK(r.clicked_link == NULL && sink.links == 0, "press waits for release before opening link");
     cui_end_frame(ui);
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
-    cui_begin_frame(ui, 1.0f / 60.0f);
-    cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
-    cui_end_frame(ui);
-
-    /* 3. Primary+click opens plain-text URL, sets hand cursor, and doesn't start selection */
-    cui_input_key(ui, CUI_KEY_NONE, false, CUI_MOD_PRIMARY);
-    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
     cui_begin_frame(ui, 1.0f / 60.0f);
     r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
     CHECK(r.clicked_link && strcmp(r.clicked_link, "https://en.wikipedia.org/wiki/C_(lang)") == 0,
-          "Primary+click opens plain-text URL");
+          "plain click opens plain-text URL on release");
     CHECK(sink.links == 1 && strcmp(sink.link, "https://en.wikipedia.org/wiki/C_(lang)") == 0,
           "on_link called for plain-text URL");
-    CHECK(cui_get_cursor(ui) == CUI_CURSOR_HAND, "Primary+hover sets hand cursor for plain-text URL");
-    CHECK(!cui_vterm_has_selection(t), "Primary+click on link does not start selection");
+    CHECK(!cui_vterm_has_selection(t), "plain click on link does not leave selection");
     cui_end_frame(ui);
     cui_sw_render(sw, cui_get_draw_data(ui), fb, 800, 500, 800 * 4, CUI_SW_RGBA);
-    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
 
-    /* 4. www. normalization + trailing dot trim */
+    /* 3. Dragging across a URL selects text instead of opening the link */
+    cui_input_mouse_move(ui, pad_x + 6.5f * cw, y_row0);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    cui_end_frame(ui);
+    cui_input_mouse_move(ui, pad_x + 15.5f * cw, y_row0);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    CHECK(r.clicked_link == NULL && sink.links == 1, "dragging across URL does not open link");
+    CHECK(cui_vterm_has_selection(t), "dragging across URL selects text");
+    cui_end_frame(ui);
+    cui_vterm_clear_selection(t);
+
+    /* 4. www. normalization + trailing dot trim (plain click) */
     float y_row1 = pad_y + 1.5f * ch;
     cui_input_mouse_move(ui, pad_x + 4.5f * cw, y_row1);
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
     cui_begin_frame(ui, 1.0f / 60.0f);
     r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(700), .height = CUI_PX(240));
     CHECK(r.clicked_link && strcmp(r.clicked_link, "https://www.example.com/docs") == 0,
           "www. link normalized with https:// and trailing dot trimmed");
     cui_end_frame(ui);
-    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
 
     /* 5. mailto: detection */
     cui_input_mouse_move(ui, pad_x + 25.5f * cw, y_row1);
@@ -771,11 +785,14 @@ static void test_vterm_plain_text_links(void) {
     cui_input_mouse_move(ui, pad_x + 3.5f * cw, pad_y + 1.5f * ch);
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
     cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-links", t, .width = CUI_PX(260), .height = CUI_PX(100));
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60.0f);
     r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(260), .height = CUI_PX(100));
     CHECK(r.clicked_link && strcmp(r.clicked_link, "https://github.com/mzgs/Better-C-UI/issues/42") == 0,
           "soft-wrapped plain-text URL detected and clicked from continuation row");
     cui_end_frame(ui);
-    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
 
     /* Push wrapped URL into scrollback, scroll up to it, and click it */
     for (int k = 0; k < 10; k++) cui_vterm_feed(t, "filler line\r\n", 13);
@@ -783,12 +800,14 @@ static void test_vterm_plain_text_links(void) {
     cui_input_mouse_move(ui, pad_x + 5.5f * cw, pad_y + 0.5f * ch);
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
     cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-links", t, .width = CUI_PX(260), .height = CUI_PX(100));
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60.0f);
     r = cui_vterm(ui, "vt-links", t, .width = CUI_PX(260), .height = CUI_PX(100));
     CHECK(r.clicked_link && strcmp(r.clicked_link, "https://github.com/mzgs/Better-C-UI/issues/42") == 0,
           "wrapped plain-text URL in scrollback detected and clicked");
     cui_end_frame(ui);
-    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
-    cui_input_key(ui, CUI_KEY_NONE, false, 0);
 
     free(fb);
     cui_vterm_destroy(t);

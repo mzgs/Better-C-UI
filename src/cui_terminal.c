@@ -236,18 +236,19 @@ typedef struct { uint64_t line; uint32_t col; } cui__tm_pos;   /* line number (t
 
 typedef struct {
     double top;                    /* first row in view */
-    bool follow, init, selecting, has_sel;
+    bool follow, init, selecting, has_sel, link_pending;
     cui__tm_pos a, b;              /* selection: anchor and moving end */
     char input[1024];
     char hist[32][256]; int hn, hpos; bool browsing;
     float press_x, press_y;
+    uint64_t link_line; uint32_t link_c0, link_c1;
 } cui__tm_state;
 
 typedef struct {
     const cui_terminal_buffer *t;   /* read during the paint only (the lines in view are unchanged until then) */
     double top; int cols; float cw, lh, size;
     bool has_sel; cui__tm_pos s0, s1;
-    bool has_link, link_active; uint64_t link_line; uint32_t link_c0, link_c1;
+    bool has_link; uint64_t link_line; uint32_t link_c0, link_c1;
     cui_color fg, sel, bar, link_col;
     float bar_t; double rows_total;
     cui_id wheel;
@@ -374,7 +375,7 @@ static void cui__paint_terminal(cui_ctx *ui, cui_node *n, void *data) {
                 uint32_t rowi = c / (uint32_t)p->cols, end = CUI_MIN(c1, (rowi + 1) * (uint32_t)p->cols);
                 float sy = y + rowi * p->lh;
                 if (sy <= r.y + r.h && sy + p->lh >= r.y)
-                    cui_draw_rect(ui, (cui_rect){ x0 + (c % (uint32_t)p->cols) * p->cw, sy + p->lh - 3, (end - c) * p->cw, p->link_active ? 1.5f : 1.0f }, CUI_CORNERS(0), p->link_col);
+                    cui_draw_rect(ui, (cui_rect){ x0 + (c % (uint32_t)p->cols) * p->cw, sy + p->lh - 3, (end - c) * p->cw, 1.5f }, CUI_CORNERS(0), p->link_col);
                 c = end;
             }
         }
@@ -643,7 +644,7 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
         at_ok = true;
         float first_y = pr.y + 6 + (float)(floor(st->top) - st->top) * lh;
         float clip_top = first_y < pr.y + 6 - 0.5f ? first_y + lh : pr.y + 3;
-        if (vr.hovered && !st->selecting && raw_rr >= 0 && sub >= 0 && sub < nr &&
+        if (vr.hovered && (!st->selecting || st->link_pending) && raw_rr >= 0 && sub >= 0 && sub < nr &&
             ui->my >= clip_top && ui->my < pr.y + pr.h - 3) {
             long cell_cc = (long)floorf((ui->mx - pr.x - 10) / cw);
             if (cell_cc >= 0 && cell_cc < cols) {
@@ -655,7 +656,6 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
             }
         }
     }
-    bool primary = (ui->mods & CUI_MOD_PRIMARY) != 0;
     const char *hover_url = NULL;
     uint64_t link_line = 0;
     uint32_t link_c0 = 0, link_c1 = 0;
@@ -666,24 +666,33 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
             res.hovered_link = hover_url;
         }
     }
-    bool link_click = false;
-    if (hover_url && primary && vr.active && ui->mpressed[0]) {
-        res.link = hover_url;
-        link_click = true;
+    if (vr.active && ui->mpressed[0] && at_ok) {
+        st->a = st->b = at; st->selecting = true; st->has_sel = false; st->press_x = ui->mx; st->press_y = ui->my;
+        st->link_pending = hover_url != NULL && cui_mouse_clicks(ui) <= 1;
+        if (st->link_pending) { st->link_line = link_line; st->link_c0 = link_c0; st->link_c1 = link_c1; }
     }
-    if (!link_click && vr.active && ui->mpressed[0] && at_ok) { st->a = st->b = at; st->selecting = true; st->has_sel = false; st->press_x = ui->mx; st->press_y = ui->my; }
     if (st->selecting && ui->mdown[0] && at_ok) {
         st->b = at;
-        if (fabsf(ui->mx - st->press_x) + fabsf(ui->my - st->press_y) > 3) st->has_sel = true;
+        if (fabsf(ui->mx - st->press_x) + fabsf(ui->my - st->press_y) > 3) {
+            st->has_sel = true;
+            if (st->link_pending) { st->link_pending = false; hover_url = NULL; res.hovered_link = NULL; }
+        }
         /* dragging past the edge scrolls */
         if (ui->my < pr.y) { st->top = CUI_MAX(0.0, st->top - 0.5); st->follow = false; ui->animating = true; }
         if (ui->my > pr.y + pr.h) { st->top = CUI_MIN(maxtop, st->top + 0.5); ui->animating = true; }
     }
     if (st->selecting && !ui->mdown[0]) {
         st->selecting = false;
+        if (st->link_pending) {
+            st->link_pending = false;
+            if (!st->has_sel && hover_url && link_line == st->link_line && link_c0 == st->link_c0 && link_c1 == st->link_c1 &&
+                fabsf(ui->mx - st->press_x) + fabsf(ui->my - st->press_y) <= 3) {
+                res.link = hover_url;
+            }
+        }
         ui->focus = o->no_input ? vid : fid;   /* keys reach the terminal; a click on the output types at the prompt */
     }
-    if (vr.hovered) cui__set_cursor(ui, (hover_url && primary) ? CUI_CURSOR_HAND : CUI_CURSOR_TEXT);
+    if (vr.hovered) cui__set_cursor(ui, hover_url ? CUI_CURSOR_HAND : CUI_CURSOR_TEXT);
     cui__tm_pos s0 = st->a, s1 = st->b;
     if (s1.line < s0.line || (s1.line == s0.line && s1.col < s0.col)) { cui__tm_pos tmp = s0; s0 = s1; s1 = tmp; }
     /* the copy shortcut copies a selection; Ctrl+C without one interrupts; Ctrl+L clears */
@@ -750,10 +759,10 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
     memset(p, 0, sizeof *p);
     p->t = ok ? t : NULL; p->top = st->top; p->cols = cols; p->cw = cw; p->lh = lh; p->size = size;
     p->has_sel = st->has_sel; p->s0 = s0; p->s1 = s1;
-    p->has_link = hover_url != NULL; p->link_active = primary; p->link_line = link_line; p->link_c0 = link_c0; p->link_c1 = link_c1;
+    p->has_link = hover_url != NULL; p->link_line = link_line; p->link_c0 = link_c0; p->link_c1 = link_c1;
     p->fg = CUI_C(ui, FOREGROUND);
     p->sel = cui_alpha(cui__emphasis(ui), ui->mode == CUI_THEME_DARK ? 0.3f : 0.18f);
-    p->link_col = primary ? cui__emphasis(ui) : cui_alpha(cui__emphasis(ui), 0.55f);
+    p->link_col = cui__emphasis(ui);
     p->bar = CUI_C(ui, BORDER_STRONG); p->bar_t = vr.hovered || !st->follow ? 1 : 0; p->rows_total = rows_total;
     p->wheel = wid;
     ui->nodes[v].paint = cui__paint_terminal;

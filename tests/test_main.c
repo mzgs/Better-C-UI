@@ -7488,7 +7488,7 @@ static void test_terminal(void) {
     CHECK(!strcmp(g_clip, "hello world\nsecond line"));
     c.interrupted = false;
 
-    /* plain-text URL hover and Cmd/Ctrl+click (with ANSI colors and punctuation trimming) */
+    /* plain-text URL hover and direct click (no modifier required; drag still selects) */
     cui_input_key(ui, CUI_KEY_NONE, false, 0);
     cui_terminal_clear(&t);
     cui_terminal_write(&t, "See \x1b[34m(https://example.com/a_(b)).\x1b[0m and www.example.org/p\n", -1);
@@ -7497,32 +7497,34 @@ static void test_terminal(void) {
     cui_input_mouse_move(ui, x0 + 10.5f * cw, y0 + lh * 0.5f);
     run(ui, build_tm, &c, 1);
     CHECK(c.r.hovered_link && !strcmp(c.r.hovered_link, "https://example.com/a_(b)"));
-    CHECK(c.r.link == NULL && cui_get_cursor(ui) == CUI_CURSOR_TEXT);
-    /* plain click without Primary does not open link */
+    CHECK(c.r.link == NULL && cui_get_cursor(ui) == CUI_CURSOR_HAND);
+    /* plain click opens link on release without Cmd/Ctrl */
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
     run(ui, build_tm, &c, 1);
     CHECK(c.r.link == NULL);
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
     run(ui, build_tm, &c, 1);
-    /* Primary+hover shows hand cursor and Primary+click reports r.link */
-    cui_input_key(ui, CUI_KEY_NONE, false, CUI_MOD_PRIMARY);
+    CHECK(c.r.link && !strcmp(c.r.link, "https://example.com/a_(b)"));
+    /* dragging across the URL selects text instead of opening the link */
+    cui_input_mouse_move(ui, x0 + 6.5f * cw, y0 + lh * 0.5f);
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
     run(ui, build_tm, &c, 1);
-    CHECK(c.r.link && !strcmp(c.r.link, "https://example.com/a_(b)"));
-    CHECK(cui_get_cursor(ui) == CUI_CURSOR_HAND);
+    cui_input_mouse_move(ui, x0 + 15.5f * cw, y0 + lh * 0.5f);
+    run(ui, build_tm, &c, 1);
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
     run(ui, build_tm, &c, 1);
-    /* www. link normalized to https:// */
+    CHECK(c.r.link == NULL);
+    /* www. link normalized to https:// on plain click */
     cui_input_mouse_move(ui, x0 + 40.5f * cw, y0 + lh * 0.5f);
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
     run(ui, build_tm, &c, 1);
-    CHECK(c.r.link && !strcmp(c.r.link, "https://www.example.org/p"));
     cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
-    cui_input_key(ui, CUI_KEY_NONE, false, 0);
+    run(ui, build_tm, &c, 1);
+    CHECK(c.r.link && !strcmp(c.r.link, "https://www.example.org/p"));
     /* non-link text and empty tail do not match */
     cui_input_mouse_move(ui, x0 + 1.5f * cw, y0 + lh * 0.5f);
     run(ui, build_tm, &c, 1);
-    CHECK(c.r.hovered_link == NULL);
+    CHECK(c.r.hovered_link == NULL && cui_get_cursor(ui) == CUI_CURSOR_TEXT);
     cui_input_mouse_move(ui, x0 + 70.0f * cw, y0 + lh * 0.5f);
     run(ui, build_tm, &c, 1);
     CHECK(c.r.hovered_link == NULL);

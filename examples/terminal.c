@@ -70,7 +70,7 @@ static void feed_demo_content(cui_vterm_session *s) {
         "\x1b[4:2mDouble\x1b[0m  \x1b[4:3mCurly\x1b[0m  \x1b[9mStrike\x1b[0m  \x1b[7mReverse\x1b[0m\r\n"
         "  \x1b[32m✓\x1b[0m Block bars:  \x1b[38;2;166;227;161m████████████\x1b[38;2;249;226;175m█████\x1b[38;2;243;139;168m███\x1b[0m 84%\r\n"
         "  \x1b[32m✓\x1b[0m Features:    PTY (forkpty/ConPTY), reflow, scrollback, search, OSC 52\r\n"
-        "  \x1b[32m✓\x1b[0m Hyperlink:   \x1b]8;;https://github.com/mzgs/Better-C-UI\x07\x1b[38;2;137;180;250mhttps://github.com/mzgs/Better-C-UI\x1b[0m\x1b]8;;\x07 (Cmd/Ctrl+click)\r\n\r\n"
+        "  \x1b[32m✓\x1b[0m Hyperlink:   \x1b]8;;https://github.com/mzgs/Better-C-UI\x07\x1b[38;2;137;180;250mhttps://github.com/mzgs/Better-C-UI\x1b[0m\x1b]8;;\x07 (click to open)\r\n\r\n"
         "\x1b[1;32m>\x1b[0m \x1b[1;34m~/Better-C-UI\x1b[0m \x1b[33m(main)\x1b[0m $ ";
     cui_vterm_feed(s, demo, strlen(demo));
 }

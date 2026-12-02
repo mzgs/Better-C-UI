@@ -3269,10 +3269,10 @@ CUI_API void cui_log_view_ex(cui_ctx *ui, const char *id, cui_log_buffer *buf, c
  *
  * Long lines wrap. The view follows the newest line until you scroll up.
  * Drag to select, Ctrl+C copies the selection (or, with none, sets
- * r.interrupt), Ctrl+L clears, Cmd+click (Ctrl+click on Linux/Windows) on a
- * URL reports r.link, Up and Down walk the history and clicking the output
- * puts the keyboard in the input line. Only the rows in view are drawn. Text
- * is left to right, one cell per character. */
+ * r.interrupt), Ctrl+L clears, clicking a URL reports r.link, Up and Down
+ * walk the history and clicking the output puts the keyboard in the input
+ * line. Only the rows in view are drawn. Text is left to right, one cell
+ * per character. */
 typedef struct cui_terminal_line {
     uint32_t offset;           /* where the line's bytes start in the buffer's `text` */
     uint32_t len;              /* bytes of the line, with its color sequences */
@@ -3308,7 +3308,7 @@ typedef struct cui_terminal_result {
     const char *command;       /* the line entered (Enter), already echoed; valid this frame */
     bool interrupt;            /* Ctrl+C with nothing selected */
     const char *hovered_link;  /* URL under the pointer, or NULL; valid this frame */
-    const char *link;          /* URL Cmd+clicked (Ctrl+clicked on Linux/Windows), or NULL; valid this frame */
+    const char *link;          /* URL clicked this frame, or NULL; valid this frame */
 } cui_terminal_result;
 CUI_API cui_terminal_result cui_terminal_ex(cui_ctx *ui, const char *id, cui_terminal_buffer *t, const cui_terminal_opts *opts);
 
