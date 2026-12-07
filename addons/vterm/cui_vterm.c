@@ -76,8 +76,10 @@ struct cui_vterm_session {
     void *user;
     void (*on_wakeup)(void *user);
     void (*on_input)(void *user, const char *data, size_t len);
+    void (*on_output)(void *user, const char *data, size_t len);
     void (*on_bell)(void *user);
     void (*on_title)(void *user, const char *title);
+    void (*on_cwd)(void *user, const char *cwd);
     void (*on_exit)(void *user, int exit_code);
     void (*on_clipboard)(void *user, const char *utf8);
     void (*on_link)(void *user, const char *url);
@@ -99,10 +101,14 @@ struct cui_vterm_session {
     bool focus_report;
     bool last_reported_focus;
 
-    /* title & bell & OSC 52 */
+    /* title & cwd & bell & OSC 52 */
     char title[512];
     size_t title_len;
     bool title_changed;
+    char cwd[4096];
+    bool cwd_changed;
+    char osc7_buf[4096];
+    size_t osc7_len;
     bool bell_pending;
     bool bell_frame;
     char osc52_buf[16384];
@@ -624,8 +630,73 @@ static void cui__vt_on_output(const char *s, size_t len, void *user) {
     cui_vterm_write(t, s, len);
 }
 
+static int cui__vt_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool cui__vt_parse_osc7_uri(const char *uri, char *out, size_t cap) {
+    if (!uri || !out || cap < 2) return false;
+    /* Expect file://<host>/<percent-encoded-path> */
+    if ((uri[0] != 'f' && uri[0] != 'F') || (uri[1] != 'i' && uri[1] != 'I') ||
+        (uri[2] != 'l' && uri[2] != 'L') || (uri[3] != 'e' && uri[3] != 'E') ||
+        uri[4] != ':' || uri[5] != '/' || uri[6] != '/') {
+        return false;
+    }
+    const char *path = strchr(uri + 7, '/');
+    if (!path) return false;
+
+    size_t n = 0;
+    for (const char *p = path; *p; p++) {
+        unsigned char ch;
+        if (*p == '%') {
+            int hi = cui__vt_hex_val(p[1]);
+            int lo = hi >= 0 ? cui__vt_hex_val(p[2]) : -1;
+            if (hi < 0 || lo < 0) return false;
+            ch = (unsigned char)((hi << 4) | lo);
+            p += 2;
+        } else {
+            ch = (unsigned char)*p;
+        }
+        if (ch < 0x20 || ch == 0x7f) return false;
+        if (n + 1 >= cap) return false;
+        out[n++] = (char)ch;
+    }
+    if (n == 0) return false;
+    out[n] = '\0';
+#ifdef _WIN32
+    if (n >= 3 && out[0] == '/' &&
+        ((out[1] >= 'A' && out[1] <= 'Z') || (out[1] >= 'a' && out[1] <= 'z')) &&
+        out[2] == ':') {
+        memmove(out, out + 1, n);
+    }
+#endif
+    return true;
+}
+
 static int cui__vt_on_osc(int command, VTermStringFragment frag, void *user) {
     cui_vterm_session *t = (cui_vterm_session *)user;
+    if (command == 7) {
+        if (frag.initial) t->osc7_len = 0;
+        if (frag.str && frag.len > 0) {
+            size_t avail = sizeof(t->osc7_buf) - 1 - t->osc7_len;
+            size_t take = frag.len < avail ? frag.len : avail;
+            memcpy(t->osc7_buf + t->osc7_len, frag.str, take);
+            t->osc7_len += take;
+        }
+        t->osc7_buf[t->osc7_len] = '\0';
+        if (frag.final) {
+            char decoded[sizeof(t->cwd)];
+            if (cui__vt_parse_osc7_uri(t->osc7_buf, decoded, sizeof decoded)) {
+                snprintf(t->cwd, sizeof t->cwd, "%s", decoded);
+                t->cwd_changed = true;
+                if (t->on_cwd) t->on_cwd(t->user, t->cwd);
+            }
+        }
+        return 1;
+    }
     if (command != 8) return 0;
     if (frag.initial) t->osc8_len = 0;
     if (frag.str && frag.len > 0) {
@@ -1001,8 +1072,10 @@ static void cui__vt_save_desc(cui_vterm_session *t, const cui_vterm_desc *d) {
     t->user = d->user;
     t->on_wakeup = d->on_wakeup;
     t->on_input = d->on_input;
+    t->on_output = d->on_output;
     t->on_bell = d->on_bell;
     t->on_title = d->on_title;
+    t->on_cwd = d->on_cwd;
     t->on_exit = d->on_exit;
     t->on_clipboard = d->on_clipboard;
     t->on_link = d->on_link;
@@ -1128,6 +1201,10 @@ bool cui_vterm_restart(cui_vterm_session *t, const cui_vterm_desc *desc) {
     t->pending_clipboard = NULL;
     t->osc8_len = 0;
     t->osc8_buf[0] = '\0';
+    t->osc7_len = 0;
+    t->osc7_buf[0] = '\0';
+    t->cwd[0] = '\0';
+    t->cwd_changed = false;
     t->bell_flash_active = false;
     t->bell_flash_alpha = 0.0f;
     t->title[0] = '\0';
@@ -1147,6 +1224,45 @@ bool cui_vterm_restart(cui_vterm_session *t, const cui_vterm_desc *desc) {
     return cui__vt_spawn_pty_from_saved(t);
 }
 
+bool cui_vterm_restart_keep_screen(cui_vterm_session *t, const cui_vterm_desc *desc) {
+    if (!t) return false;
+    if (t->pty) {
+        cui__vt_pty_destroy(t->pty);
+        t->pty = NULL;
+    }
+    if (desc) cui__vt_save_desc(t, desc);
+    if (t->alt_screen && t->vt) {
+        static const char exit_alt[] = "\x1b[?1049l";
+        vterm_input_write(t->vt, exit_alt, sizeof(exit_alt) - 1);
+    }
+    t->exited = false;
+    t->exit_code = 0;
+    t->exit_notified = false;
+    t->selecting = false;
+    t->dragging_bar = false;
+    t->mouse_buttons_down = 0;
+    t->last_reported_focus = false;
+    t->osc52_len = 0;
+    if (t->osc52_accum) t->osc52_accum[0] = '\0';
+    free(t->pending_clipboard);
+    t->pending_clipboard = NULL;
+    t->osc8_len = 0;
+    t->osc8_buf[0] = '\0';
+    t->osc7_len = 0;
+    t->osc7_buf[0] = '\0';
+    t->cwd[0] = '\0';
+    t->cwd_changed = false;
+    t->active_link_id = 0;
+    t->bell_flash_active = false;
+    t->bell_flash_alpha = 0.0f;
+    t->bell_pending = false;
+    t->mouse_mode = VTERM_PROP_MOUSE_NONE;
+    t->focus_report = false;
+    cui__vt_sync_row_cont(t);
+    cui__vt_sync_cursor(t);
+    return cui__vt_spawn_pty_from_saved(t);
+}
+
 bool cui_vterm_poll(cui_vterm_session *t) {
     if (!t) return false;
     bool changed = false;
@@ -1157,6 +1273,7 @@ bool cui_vterm_poll(cui_vterm_session *t) {
         int code = 0;
         if (cui__vt_pty_drain(t->pty, &buf, &len, &exited, &code)) {
             if (buf && len > 0) {
+                if (t->on_output) t->on_output(t->user, buf, len);
                 vterm_input_write(t->vt, buf, len);
                 cui__vt_sync_cursor(t);
                 changed = true;
@@ -1270,6 +1387,8 @@ void cui_vterm_reset(cui_vterm_session *t, bool hard) {
         cui__vt_links_free_all(t);
         t->osc8_len = 0;
         t->osc8_buf[0] = '\0';
+        t->osc7_len = 0;
+        t->osc7_buf[0] = '\0';
         t->has_sel = false;
         t->selecting = false;
         if (t->search_query && *t->search_query) t->search_dirty = true;
@@ -1414,6 +1533,31 @@ char *cui_vterm_copy_selection(const cui_vterm_session *t) {
     return buf;
 }
 
+char *cui_vterm_copy_screen(const cui_vterm_session *t) {
+    if (!t || t->rows <= 0) return NULL;
+    size_t len = 0, cap = 256;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return NULL;
+    int64_t screen_top = cui__vt_screen_top_line_id(t);
+    int64_t top_line = t->alt_screen ? screen_top : (screen_top - t->scroll_offset);
+    for (int r = 0; r < t->rows; r++) {
+        int64_t line = top_line + r;
+        int lcols = cui__vt_line_cols_abs(t, line);
+        if (lcols > 0) cui__vt_append_line_range(t, line, 0, lcols - 1, true, &buf, &len, &cap);
+        if (r + 1 < t->rows) {
+            if (len + 2 > cap) {
+                cap *= 2;
+                char *nb = (char *)realloc(buf, cap);
+                if (!nb) { free(buf); return NULL; }
+                buf = nb;
+            }
+            buf[len++] = '\n';
+        }
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
 int cui_vterm_search(cui_vterm_session *t, const char *query, bool case_sensitive) {
     if (!t) return 0;
     free(t->search_query);
@@ -1463,7 +1607,11 @@ bool cui_vterm_is_running(const cui_vterm_session *t) {
 bool cui_vterm_has_exited(const cui_vterm_session *t) { return t ? t->exited : false; }
 int cui_vterm_exit_code(const cui_vterm_session *t) { return t ? t->exit_code : 0; }
 bool cui_vterm_is_alt_screen(const cui_vterm_session *t) { return t ? t->alt_screen : false; }
+bool cui_vterm_is_mouse_grabbed(const cui_vterm_session *t) { return t ? (t->mouse_mode != VTERM_PROP_MOUSE_NONE) : false; }
 const char *cui_vterm_title(const cui_vterm_session *t) { return t ? t->title : ""; }
+const char *cui_vterm_cwd(const cui_vterm_session *t) { return t ? t->cwd : ""; }
+int cui_vterm_child_pid(const cui_vterm_session *t) { return (t && t->pty && !t->no_pty) ? cui__vt_pty_child_pid(t->pty) : -1; }
+int cui_vterm_fg_pid(const cui_vterm_session *t) { return (t && t->pty && !t->no_pty) ? cui__vt_pty_fg_pid(t->pty) : -1; }
 int cui_vterm_cols(const cui_vterm_session *t) { return t ? t->cols : 0; }
 int cui_vterm_rows(const cui_vterm_session *t) { return t ? t->rows : 0; }
 
@@ -1488,6 +1636,18 @@ char *cui_vterm_get_line_text(const cui_vterm_session *t, int row) {
     if (!buf) return NULL;
     int64_t line = cui__vt_screen_top_line_id(t) + row;
     cui__vt_append_line_range(t, line, 0, t->cols - 1, true, &buf, &len, &cap);
+    buf[len] = '\0';
+    return buf;
+}
+
+char *cui_vterm_get_scrollback_line(const cui_vterm_session *t, int index) {
+    if (!t || index < 0 || index >= t->sb_count) return NULL;
+    size_t len = 0, cap = 128;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return NULL;
+    int64_t line = cui__vt_oldest_line_id(t) + index;
+    int lcols = cui__vt_line_cols_abs(t, line);
+    if (lcols > 0) cui__vt_append_line_range(t, line, 0, lcols - 1, true, &buf, &len, &cap);
     buf[len] = '\0';
     return buf;
 }
@@ -2675,6 +2835,7 @@ typedef struct cui__vt_paint_data {
     cui_texture bg_image;
     float bg_opacity;
     cui_vterm_cursor_style cursor_style;
+    float cursor_width;
     bool cursor_blink;
     float blink_interval;
     bool focused;
@@ -2928,7 +3089,10 @@ static void cui__vt_paint(cui_ctx *ui, cui_rect r, void *user) {
                                  cui__vt_rgba(0, 0, 0, 0), cui_alpha(th->cursor, 0.75f), 1.0f);
         } else if (cursor_lit) {
             if (eff_shape == VTERM_PROP_CURSORSHAPE_BAR_LEFT) {
-                cui_draw_rect(ui, (cui_rect){ cx, cy + 1.0f, 2.0f, ch - 2.0f }, CUI_CORNERS(1), th->cursor);
+                float bw = p->cursor_width > 0.0f ? p->cursor_width : 2.0f;
+                if (bw < 1.0f) bw = 1.0f;
+                if (bw > cw) bw = cw;
+                cui_draw_rect(ui, (cui_rect){ cx, cy + 1.0f, bw, ch - 2.0f }, CUI_CORNERS(1), th->cursor);
             } else if (eff_shape == VTERM_PROP_CURSORSHAPE_UNDERLINE) {
                 cui_draw_rect(ui, (cui_rect){ cx, cy + ch - 2.0f, cur_w, 2.0f }, CUI_CORNERS(1), th->cursor);
             }
@@ -3044,6 +3208,7 @@ cui_vterm_result cui_vterm_ex(cui_ctx *ui, const char *id, cui_vterm_session *t,
     pd.bg_image = opts->bg_image;
     pd.bg_opacity = opts->bg_opacity;
     pd.cursor_style = opts->cursor_style;
+    pd.cursor_width = opts->cursor_width;
     pd.cursor_blink = opts->cursor_blink;
     pd.blink_interval = blink_interval;
     pd.no_scrollbar = opts->no_scrollbar;
@@ -3149,6 +3314,8 @@ cui_vterm_result cui_vterm_ex(cui_ctx *ui, const char *id, cui_vterm_session *t,
     res.exit_code = t->exit_code;
     res.bell = t->bell_frame;
     res.title_changed = t->title_changed;
+    res.cwd_changed = t->cwd_changed;
+    t->cwd_changed = false;
     res.has_selection = t->has_sel;
     res.cols = t->cols;
     res.rows = t->rows;

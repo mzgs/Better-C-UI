@@ -68,6 +68,8 @@ CUI_API void cui_app_wakeup(cui_app *app);
 
 /* Creates the app, calls frame() until the window closes, destroys it. */
 CUI_API int cui_app_run(const cui_app_desc *desc, void (*frame)(cui_ctx *ui, void *user), void *user);
+/* Returns the currently active app (e.g. from inside a cui_app_run callback), or NULL. */
+CUI_API cui_app *cui_app_current(void);
 
 /* The functions below take NULL for "the app that is running", which is how a
  * cui_app_run callback reaches its window: cui_app_quit(NULL). */

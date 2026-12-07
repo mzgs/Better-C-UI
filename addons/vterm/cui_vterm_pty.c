@@ -462,6 +462,20 @@ bool cui__vt_pty_is_alive(const cui__vt_pty *p) {
     return alive;
 }
 
+int cui__vt_pty_child_pid(const cui__vt_pty *p) {
+    if (!p) return -1;
+    cui__vt_pty *mp = (cui__vt_pty *)p;
+    EnterCriticalSection(&mp->lock);
+    int pid = (!mp->exited && mp->proc) ? (int)GetProcessId(mp->proc) : -1;
+    LeaveCriticalSection(&mp->lock);
+    return pid > 0 ? pid : -1;
+}
+
+int cui__vt_pty_fg_pid(const cui__vt_pty *p) {
+    (void)p;
+    return -1;
+}
+
 #else
 /* ------------------------------------------------------------------------ */
 /* POSIX forkpty + poll reader thread                                       */
@@ -922,5 +936,25 @@ bool cui__vt_pty_is_alive(const cui__vt_pty *p) {
     bool alive = !mp->exited && mp->master_fd >= 0;
     pthread_mutex_unlock(&mp->lock);
     return alive;
+}
+
+int cui__vt_pty_child_pid(const cui__vt_pty *p) {
+    if (!p) return -1;
+    cui__vt_pty *mp = (cui__vt_pty *)p;
+    pthread_mutex_lock(&mp->lock);
+    int pid = (!mp->exited && mp->child_pid > 0) ? (int)mp->child_pid : -1;
+    pthread_mutex_unlock(&mp->lock);
+    return pid;
+}
+
+int cui__vt_pty_fg_pid(const cui__vt_pty *p) {
+    if (!p) return -1;
+    cui__vt_pty *mp = (cui__vt_pty *)p;
+    pthread_mutex_lock(&mp->lock);
+    int fd = (!mp->exited && mp->master_fd >= 0) ? mp->master_fd : -1;
+    pthread_mutex_unlock(&mp->lock);
+    if (fd < 0) return -1;
+    pid_t fg = tcgetpgrp(fd);
+    return fg > 0 ? (int)fg : -1;
 }
 #endif

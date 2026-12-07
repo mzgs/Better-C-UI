@@ -32,5 +32,7 @@ void cui__vt_pty_resize(cui__vt_pty *pty, int cols, int rows);
  * Sets *exited_out / *exit_code_out if the child process has exited. */
 bool cui__vt_pty_drain(cui__vt_pty *pty, char **out_buf, size_t *out_len, bool *exited_out, int *exit_code_out);
 bool cui__vt_pty_is_alive(const cui__vt_pty *pty);
+int cui__vt_pty_child_pid(const cui__vt_pty *pty);
+int cui__vt_pty_fg_pid(const cui__vt_pty *pty);
 
 #endif /* CUI_VTERM_INTERNAL_H */

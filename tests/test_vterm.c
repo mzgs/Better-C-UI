@@ -24,10 +24,14 @@ static int g_fail = 0;
 typedef struct test_sink {
     char out[4096];
     size_t out_len;
+    char raw_out[4096];
+    size_t raw_out_len;
     char title[256];
+    char cwd[512];
     char clip[256];
     char link[256];
     int bells;
+    int cwds;
     int exits;
     int last_exit;
     int links;
@@ -42,10 +46,23 @@ static void sink_input(void *user, const char *data, size_t len) {
         s->out[s->out_len] = '\0';
     }
 }
+static void sink_output(void *user, const char *data, size_t len) {
+    test_sink *s = (test_sink *)user;
+    if (s->raw_out_len + len < sizeof(s->raw_out)) {
+        memcpy(s->raw_out + s->raw_out_len, data, len);
+        s->raw_out_len += len;
+        s->raw_out[s->raw_out_len] = '\0';
+    }
+}
 static void sink_bell(void *user) { ((test_sink *)user)->bells++; }
 static void sink_title(void *user, const char *title) {
     test_sink *s = (test_sink *)user;
     snprintf(s->title, sizeof s->title, "%s", title ? title : "");
+}
+static void sink_cwd(void *user, const char *cwd) {
+    test_sink *s = (test_sink *)user;
+    s->cwds++;
+    snprintf(s->cwd, sizeof s->cwd, "%s", cwd ? cwd : "");
 }
 static void sink_exit(void *user, int code) {
     test_sink *s = (test_sink *)user;
@@ -815,6 +832,106 @@ static void test_vterm_plain_text_links(void) {
     cui_sw_destroy(sw);
 }
 
+static void test_vterm_extras_osc7_screen_history_cursor(void) {
+    test_sink sink;
+    memset(&sink, 0, sizeof sink);
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.no_pty = true;
+    d.cols = 40;
+    d.rows = 4;
+    d.scrollback_lines = 16;
+    d.user = &sink;
+    d.on_cwd = sink_cwd;
+
+    cui_vterm_session *t = cui_vterm_create(&d);
+    CHECK(t != NULL, "extras: create no_pty session");
+    if (!t) return;
+
+    CHECK(cui_vterm_child_pid(t) == -1 && cui_vterm_fg_pid(t) == -1, "no_pty pids are -1");
+    CHECK(strcmp(cui_vterm_cwd(t), "") == 0, "initial cwd is empty");
+    CHECK(!cui_vterm_is_mouse_grabbed(t), "mouse not grabbed initially");
+
+    /* OSC 7 percent-decoded path + fragmented chunks + malformed rejection */
+    const char *osc7_a = "\x1b]7;file://myhost.local/Users/test/my%20";
+    const char *osc7_b = "dir%2B1\x07";
+    cui_vterm_feed(t, osc7_a, strlen(osc7_a));
+    cui_vterm_feed(t, osc7_b, strlen(osc7_b));
+    CHECK(sink.cwds == 1 && strcmp(sink.cwd, "/Users/test/my dir+1") == 0, "OSC 7 fragmented percent-decoded callback");
+    CHECK(strcmp(cui_vterm_cwd(t), "/Users/test/my dir+1") == 0, "cui_vterm_cwd matches");
+
+    /* Reject malformed OSC 7 (bad scheme, bad escape, NUL byte) without clobbering valid cwd */
+    const char *bad_osc7 = "\x1b]7;http://host/foo\x07\x1b]7;file://host/%ZZ\x07\x1b]7;file://host/a%00b\x07";
+    cui_vterm_feed(t, bad_osc7, strlen(bad_osc7));
+    CHECK(sink.cwds == 1 && strcmp(cui_vterm_cwd(t), "/Users/test/my dir+1") == 0, "malformed OSC 7 ignored");
+
+    /* Push lines into scrollback and verify get_scrollback_line + copy_screen */
+    const char *lines = "L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5";
+    cui_vterm_feed(t, lines, strlen(lines));
+    CHECK(cui_vterm_scrollback_count(t) == 2, "2 lines in scrollback");
+    char *sb0 = cui_vterm_get_scrollback_line(t, 0);
+    char *sb1 = cui_vterm_get_scrollback_line(t, 1);
+    char *sb_oob = cui_vterm_get_scrollback_line(t, 2);
+    CHECK(sb0 && strcmp(sb0, "L0") == 0, "scrollback[0] == L0");
+    CHECK(sb1 && strcmp(sb1, "L1") == 0, "scrollback[1] == L1");
+    CHECK(sb_oob == NULL && cui_vterm_get_scrollback_line(t, -1) == NULL, "scrollback out of range is NULL");
+    free(sb0);
+    free(sb1);
+    free(sb_oob);
+
+    char *scr = cui_vterm_copy_screen(t);
+    CHECK(scr && strcmp(scr, "L2\nL3\nL4\nL5") == 0, "copy_screen at offset 0");
+    free(scr);
+
+    cui_vterm_scroll_lines(t, 2);
+    char *scr_up = cui_vterm_copy_screen(t);
+    CHECK(scr_up && strcmp(scr_up, "L0\nL1\nL2\nL3") == 0, "copy_screen respects scroll_offset");
+    free(scr_up);
+    cui_vterm_scroll_to_bottom(t);
+
+    /* Mouse grabbed query + restart_keep_screen exits alt screen while preserving scrollback */
+    const char *enter_alt_mouse = "\x1b[?1000h\x1b[?1049hALT_CONTENT";
+    cui_vterm_feed(t, enter_alt_mouse, strlen(enter_alt_mouse));
+    CHECK(cui_vterm_is_mouse_grabbed(t), "mouse grabbed when DECSET 1000 active");
+    CHECK(cui_vterm_is_alt_screen(t), "alt screen active");
+
+    CHECK(cui_vterm_restart_keep_screen(t, NULL), "restart_keep_screen succeeds in no_pty");
+    CHECK(!cui_vterm_is_alt_screen(t), "restart_keep_screen exited alt screen");
+    CHECK(!cui_vterm_is_mouse_grabbed(t), "restart_keep_screen reset mouse_mode");
+    CHECK(strcmp(cui_vterm_cwd(t), "") == 0, "restart_keep_screen cleared stale cwd");
+    CHECK(cui_vterm_scrollback_count(t) == 2, "restart_keep_screen preserved scrollback");
+    char *kept = cui_vterm_get_scrollback_line(t, 0);
+    CHECK(kept && strcmp(kept, "L0") == 0, "restart_keep_screen preserved scrollback text");
+    free(kept);
+
+    /* Render bar cursor with custom cursor_width + cwd_changed result flag */
+    cui_sw_renderer *sw = NULL;
+    mock_plat mp;
+    cui_ctx *ui = make_ctx(&sw, &mp);
+    uint8_t *fb = (uint8_t *)calloc(800u * 500u * 4u, 1);
+
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_set_focus(ui, cui_make_id(ui, "vt-extras"));
+    cui_vterm_feed(t, "\x1b]7;file://localhost/tmp\x07", 25);
+    cui_vterm_result r = cui_vterm(ui, "vt-extras", t,
+                                   .width = CUI_PX(360), .height = CUI_PX(120),
+                                   .cursor_style = CUI_VTERM_CURSOR_BAR,
+                                   .cursor_width = 4.0f);
+    cui_end_frame(ui);
+    cui_sw_render(sw, cui_get_draw_data(ui), fb, 800, 500, 800 * 4, CUI_SW_RGBA);
+    CHECK(r.cwd_changed && strcmp(cui_vterm_cwd(t), "/tmp") == 0, "result.cwd_changed set on OSC 7");
+
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-extras", t, .width = CUI_PX(360), .height = CUI_PX(120));
+    cui_end_frame(ui);
+    CHECK(!r.cwd_changed, "result.cwd_changed clears on next frame");
+
+    free(fb);
+    cui_vterm_destroy(t);
+    cui_destroy(ui);
+    cui_sw_destroy(sw);
+}
+
 #ifndef _WIN32
 static void test_vterm_posix_pty(void) {
     test_sink sink;
@@ -828,11 +945,13 @@ static void test_vterm_posix_pty(void) {
     d.cols = 80;
     d.rows = 12;
     d.user = &sink;
+    d.on_output = sink_output;
     d.on_exit = sink_exit;
 
     cui_vterm_session *t = cui_vterm_create(&d);
     CHECK(t != NULL, "POSIX PTY spawn succeeded");
     if (!t) return;
+    CHECK(cui_vterm_child_pid(t) > 0, "POSIX PTY reports live child_pid");
 
     for (int i = 0; i < 200; i++) {
         cui_vterm_poll(t);
@@ -843,6 +962,8 @@ static void test_vterm_posix_pty(void) {
     CHECK(cui_vterm_has_exited(t), "PTY child exited");
     CHECK(cui_vterm_exit_code(t) == 42, "PTY exit code 42 captured");
     CHECK(sink.exits == 1 && sink.last_exit == 42, "on_exit callback received 42");
+    CHECK(strstr(sink.raw_out, "VTERM_PTY_OK_PASS") != NULL, "on_output observed raw PTY bytes");
+    CHECK(cui_vterm_child_pid(t) == -1 && cui_vterm_fg_pid(t) == -1, "exited PTY pids return -1");
 
     bool found = false;
     for (int r = 0; r < cui_vterm_rows(t); r++) {
@@ -870,6 +991,7 @@ int main(void) {
     test_vterm_customization_links_dialog_drops();
     test_vterm_regressions();
     test_vterm_plain_text_links();
+    test_vterm_extras_osc7_screen_history_cursor();
 #ifndef _WIN32
     test_vterm_posix_pty();
 #endif

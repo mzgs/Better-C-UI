@@ -130,6 +130,7 @@ void cui_app_destroy(cui_app *app) {
 
 /* NULL means the app that is running: a cui_app_run callback has no other way to name it */
 cui_app *cui__app_or_current(cui_app *app) { return app ? app : cui__current_app; }
+cui_app *cui_app_current(void) { return cui__current_app; }
 
 cui_ctx *cui_app_ui(cui_app *app) { app = cui__app_or_current(app); return app ? app->ui : NULL; }
 void cui_app_wakeup(cui_app *app) { if (app) cui__plat_wakeup(app); }

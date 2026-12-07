@@ -56,8 +56,10 @@ typedef struct cui_vterm_desc {
     void *user;                    /* passed to all callbacks below */
     void (*on_wakeup)(void *user); /* optional custom wakeup callback (called on PTY reader thread) */
     void (*on_input)(void *user, const char *data, size_t len); /* outgoing terminal bytes (required for custom transports in no_pty mode) */
+    void (*on_output)(void *user, const char *data, size_t len); /* raw incoming PTY bytes observed on UI thread before VT parsing */
     void (*on_bell)(void *user);
     void (*on_title)(void *user, const char *title);
+    void (*on_cwd)(void *user, const char *cwd);        /* OSC 7 working directory updated */
     void (*on_exit)(void *user, int exit_code);
     void (*on_clipboard)(void *user, const char *utf8); /* OSC 52 clipboard write; NULL uses OS clipboard when allow_osc52 is set */
     void (*on_link)(void *user, const char *url);       /* OSC 8 or detected URL clicked */
@@ -103,6 +105,7 @@ typedef struct cui_vterm_opts {
     cui_texture bg_image;          /* optional background image behind terminal fill */
     float bg_opacity;              /* background fill opacity multiplier (0..1); <=0 = 1.0 */
     cui_vterm_cursor_style cursor_style;
+    float cursor_width;            /* bar cursor width in points; <=0 = 2.0 */
     bool cursor_blink;             /* blink focused cursor via cui_request_wakeup */
     float cursor_blink_interval;   /* blink half-period in seconds; <=0 = 0.53 */
     bool visual_bell;              /* brief screen flash on BEL (\x07) */
@@ -133,6 +136,7 @@ typedef struct cui_vterm_result {
     int exit_code;
     bool bell;                     /* bell occurred this frame */
     bool title_changed;            /* OSC title changed this frame */
+    bool cwd_changed;              /* OSC 7 working directory changed this frame */
     bool resized;                  /* grid cols/rows changed this frame */
     bool has_selection;
     int cols;
@@ -154,6 +158,8 @@ CUI_VTERM_API cui_vterm_session *cui_vterm_create(const cui_vterm_desc *desc);
 CUI_VTERM_API void cui_vterm_destroy(cui_vterm_session *term);
 /* Restart the PTY process (reusing initial desc when desc is NULL). */
 CUI_VTERM_API bool cui_vterm_restart(cui_vterm_session *term, const cui_vterm_desc *desc);
+/* Restart the PTY process while preserving primary screen & scrollback (exits alt-screen if active). */
+CUI_VTERM_API bool cui_vterm_restart_keep_screen(cui_vterm_session *term, const cui_vterm_desc *desc);
 /* Terminate child process and close PTY while keeping screen/scrollback intact. */
 CUI_VTERM_API void cui_vterm_close_pty(cui_vterm_session *term);
 
@@ -186,6 +192,8 @@ CUI_VTERM_API void cui_vterm_clear_selection(cui_vterm_session *term);
 CUI_VTERM_API void cui_vterm_select_all(cui_vterm_session *term);
 /* Returns a newly allocated UTF-8 copy of the selected text (free with free()), or NULL. */
 CUI_VTERM_API char *cui_vterm_copy_selection(const cui_vterm_session *term);
+/* Returns a newly allocated UTF-8 copy of the visible viewport rows (free with free()), or NULL. */
+CUI_VTERM_API char *cui_vterm_copy_screen(const cui_vterm_session *term);
 
 /* Search across scrollback and active screen. Empty or NULL query clears matches.
  * Returns total match count and scrolls the active match into view. */
@@ -202,12 +210,18 @@ CUI_VTERM_API bool cui_vterm_is_running(const cui_vterm_session *term);
 CUI_VTERM_API bool cui_vterm_has_exited(const cui_vterm_session *term);
 CUI_VTERM_API int cui_vterm_exit_code(const cui_vterm_session *term);
 CUI_VTERM_API bool cui_vterm_is_alt_screen(const cui_vterm_session *term);
+CUI_VTERM_API bool cui_vterm_is_mouse_grabbed(const cui_vterm_session *term);
 CUI_VTERM_API const char *cui_vterm_title(const cui_vterm_session *term);
+CUI_VTERM_API const char *cui_vterm_cwd(const cui_vterm_session *term);
+CUI_VTERM_API int cui_vterm_child_pid(const cui_vterm_session *term);
+CUI_VTERM_API int cui_vterm_fg_pid(const cui_vterm_session *term);
 CUI_VTERM_API int cui_vterm_cols(const cui_vterm_session *term);
 CUI_VTERM_API int cui_vterm_rows(const cui_vterm_session *term);
 CUI_VTERM_API void cui_vterm_cursor_pos(const cui_vterm_session *term, int *row, int *col, bool *visible);
 /* Returns a newly allocated UTF-8 line (trailing spaces trimmed, free with free()), or NULL. */
 CUI_VTERM_API char *cui_vterm_get_line_text(const cui_vterm_session *term, int row);
+/* Returns a newly allocated UTF-8 scrollback line (0 = oldest, scrollback_count-1 = newest; free with free()), or NULL. */
+CUI_VTERM_API char *cui_vterm_get_scrollback_line(const cui_vterm_session *term, int index);
 CUI_VTERM_API bool cui_vterm_take_bell(cui_vterm_session *term);
 
 /* ---- Themes & widget ---- */
