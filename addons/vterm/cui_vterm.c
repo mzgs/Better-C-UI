@@ -130,6 +130,7 @@ struct cui_vterm_session {
     /* selection (monotonic line ids) */
     bool selecting;
     bool has_sel;
+    bool has_sel_anchor;
     bool sel_block;
     int64_t sel_anchor_line, sel_end_line;
     int sel_anchor_col, sel_end_col;
@@ -840,6 +841,7 @@ static int cui__vt_on_settermprop(VTermProp prop, VTermValue *val, void *user) {
         if (t->alt_screen) {
             t->scroll_offset = 0;
             t->has_sel = false;
+            t->has_sel_anchor = false;
             t->selecting = false;
         }
         if (t->search_query && *t->search_query) t->search_dirty = true;
@@ -995,6 +997,7 @@ static int cui__vt_on_sb_clear(void *user) {
     cui_vterm_session *t = (cui_vterm_session *)user;
     cui__vt_sb_free_all(t);
     t->has_sel = false;
+    t->has_sel_anchor = false;
     if (t->search_query && *t->search_query) t->search_dirty = true;
     return 1;
 }
@@ -1191,6 +1194,7 @@ bool cui_vterm_restart(cui_vterm_session *t, const cui_vterm_desc *desc) {
     t->exit_code = 0;
     t->exit_notified = false;
     t->has_sel = false;
+    t->has_sel_anchor = false;
     t->selecting = false;
     t->dragging_bar = false;
     t->mouse_buttons_down = 0;
@@ -1369,6 +1373,7 @@ void cui_vterm_clear(cui_vterm_session *t, bool clear_scrollback) {
     cui__vt_sync_row_cont(t);
     cui__vt_sync_cursor(t);
     t->has_sel = false;
+    t->has_sel_anchor = false;
     t->selecting = false;
     if (t->search_query && *t->search_query) t->search_dirty = true;
 }
@@ -1390,6 +1395,7 @@ void cui_vterm_reset(cui_vterm_session *t, bool hard) {
         t->osc7_len = 0;
         t->osc7_buf[0] = '\0';
         t->has_sel = false;
+        t->has_sel_anchor = false;
         t->selecting = false;
         if (t->search_query && *t->search_query) t->search_dirty = true;
     }
@@ -1412,11 +1418,12 @@ int cui_vterm_scroll_offset(const cui_vterm_session *t) { return (t && !t->alt_s
 int cui_vterm_scrollback_count(const cui_vterm_session *t) { return t ? t->sb_count : 0; }
 
 bool cui_vterm_has_selection(const cui_vterm_session *t) { return t ? t->has_sel : false; }
-void cui_vterm_clear_selection(cui_vterm_session *t) { if (t) { t->has_sel = false; t->selecting = false; } }
+void cui_vterm_clear_selection(cui_vterm_session *t) { if (t) { t->has_sel = false; t->has_sel_anchor = false; t->selecting = false; } }
 
 void cui_vterm_select_all(cui_vterm_session *t) {
     if (!t) return;
     t->has_sel = true;
+    t->has_sel_anchor = true;
     t->sel_block = false;
     t->sel_anchor_line = t->alt_screen ? cui__vt_screen_top_line_id(t) : cui__vt_oldest_line_id(t);
     t->sel_anchor_col = 0;
@@ -2205,6 +2212,7 @@ static void cui__vt_handle_keyboard(cui_ctx *ui, cui_vterm_session *t, const cui
     if (any_sent) {
         t->scroll_offset = 0;
         t->has_sel = false;
+        t->has_sel_anchor = false;
         t->selecting = false;
         t->blink_reset_time = cui_time(ui);
     }
@@ -2549,7 +2557,7 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
 
     if (cs->hovered && url && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
         int clicks = cui_mouse_clicks(ui);
-        if (clicks <= 1 && !alt) {
+        if (clicks <= 1 && !alt && !shift) {
             t->link_pending = true;
             t->link_press_x = mp.x;
             t->link_press_y = mp.y;
@@ -2574,6 +2582,7 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
             if (cs->hovered && url && strcmp(url, t->link_pending_url) == 0 && drag_dist <= 3.0f) {
                 t->selecting = false;
                 t->has_sel = false;
+                t->has_sel_anchor = false;
                 res->clicked_link = url;
                 if (t->on_link) t->on_link(t->user, url);
                 cui_set_cursor(ui, CUI_CURSOR_HAND);
@@ -2673,9 +2682,21 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
         int clicks = cui_mouse_clicks(ui);
         t->selecting = true;
         t->sel_block = alt && clicks <= 1;
-        if (clicks >= 3) {
+        if (clicks <= 1 && shift && (t->has_sel || t->has_sel_anchor)) {
+            int64_t oldest = t->alt_screen ? cui__vt_screen_top_line_id(t) : cui__vt_oldest_line_id(t);
+            if (t->sel_anchor_line < oldest) {
+                t->sel_anchor_line = oldest;
+                t->sel_anchor_col = 0;
+            }
+            t->sel_mode = 0;
+            t->has_sel = true;
+            t->has_sel_anchor = true;
+            t->sel_end_line = abs_line;
+            t->sel_end_col = col;
+        } else if (clicks >= 3) {
             t->sel_mode = 2;
             t->has_sel = true;
+            t->has_sel_anchor = true;
             t->sel_anchor_line = abs_line;
             t->sel_anchor_col = 0;
             t->sel_end_line = abs_line;
@@ -2683,6 +2704,7 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
         } else if (clicks == 2) {
             t->sel_mode = 1;
             t->has_sel = true;
+            t->has_sel_anchor = true;
             int w0 = col, w1 = col;
             cui__vt_expand_word(t, abs_line, col, o->word_delimiters, &w0, &w1);
             t->sel_anchor_line = abs_line;
@@ -2694,6 +2716,7 @@ static void cui__vt_handle_mouse(cui_ctx *ui, cui_vterm_session *t, const cui_vt
         } else {
             t->sel_mode = 0;
             t->has_sel = false;
+            t->has_sel_anchor = true;
             t->sel_anchor_line = abs_line;
             t->sel_anchor_col = col;
             t->sel_end_line = abs_line;

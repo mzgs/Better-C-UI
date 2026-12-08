@@ -984,6 +984,78 @@ static void test_vterm_posix_pty(void) {
 }
 #endif
 
+static void test_vterm_shift_click_selection(void) {
+    cui_ctx *ui = cui_create(NULL);
+    CHECK(ui != NULL, "create cui_ctx for shift-click test");
+    cui_set_viewport(ui, 800.0f, 400.0f, 1.0f);
+
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.no_pty = true;
+    d.cols = 60;
+    d.rows = 10;
+    cui_vterm_session *t = cui_vterm_create(&d);
+    CHECK(t != NULL, "create headless vterm");
+    cui_vterm_feed(t, "hello world https://example.com\r\nsecond line", 44);
+
+    /* Prime layout */
+    for (int f = 0; f < 2; ++f) {
+        cui_begin_frame(ui, 1.0f / 60.0f);
+        cui_vterm(ui, "vt-shift", t, .border = -1.0f, .radius = -1.0f, .pad_x = -1.0f, .pad_y = -1.0f);
+        cui_end_frame(ui);
+    }
+
+    cui_text_metrics m0 = cui_measure_text(ui, CUI_FONT_MONO, 13.0f, "0", 1);
+    float cw = m0.width;
+    float y0 = 6.0f;
+
+    /* 1. Plain click at col 0 sets anchor without selection */
+    cui_input_mouse_move(ui, cw * 0.5f, y0);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-shift", t, .border = -1.0f, .radius = -1.0f, .pad_x = -1.0f, .pad_y = -1.0f);
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-shift", t, .border = -1.0f, .radius = -1.0f, .pad_x = -1.0f, .pad_y = -1.0f);
+    cui_end_frame(ui);
+    CHECK(!cui_vterm_has_selection(t), "plain single click sets anchor without active selection");
+
+    /* 2. Shift+click at col 4 selects "hello" */
+    cui_input_key(ui, CUI_KEY_NONE, true, CUI_MOD_SHIFT);
+    cui_input_mouse_move(ui, cw * 4.5f, y0);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-shift", t, .border = -1.0f, .radius = -1.0f, .pad_x = -1.0f, .pad_y = -1.0f);
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-shift", t, .border = -1.0f, .radius = -1.0f, .pad_x = -1.0f, .pad_y = -1.0f);
+    cui_end_frame(ui);
+    char *sel = cui_vterm_copy_selection(t);
+    CHECK(sel && strcmp(sel, "hello") == 0, "shift+click extends selection from anchor to col 4 ('hello')");
+    free(sel);
+
+    /* 3. Shift+click over URL at col 16 extends selection without activating link */
+    cui_input_mouse_move(ui, cw * 16.5f, y0);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm_result r = cui_vterm(ui, "vt-shift", t, .border = -1.0f, .radius = -1.0f, .pad_x = -1.0f, .pad_y = -1.0f);
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    r = cui_vterm(ui, "vt-shift", t, .border = -1.0f, .radius = -1.0f, .pad_x = -1.0f, .pad_y = -1.0f);
+    cui_end_frame(ui);
+    cui_input_key(ui, CUI_KEY_NONE, false, 0);
+    CHECK(r.clicked_link == NULL, "shift+click over URL does not activate link");
+    sel = cui_vterm_copy_selection(t);
+    CHECK(sel && strcmp(sel, "hello world https") == 0, "shift+click over URL extends selection cleanly");
+    free(sel);
+
+    cui_vterm_destroy(t);
+    cui_destroy(ui);
+}
+
 int main(void) {
     test_core_input_apis();
     test_vterm_vt_scrollback_search_selection();
@@ -992,6 +1064,7 @@ int main(void) {
     test_vterm_regressions();
     test_vterm_plain_text_links();
     test_vterm_extras_osc7_screen_history_cursor();
+    test_vterm_shift_click_selection();
 #ifndef _WIN32
     test_vterm_posix_pty();
 #endif
