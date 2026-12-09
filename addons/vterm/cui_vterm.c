@@ -178,6 +178,27 @@ struct cui_vterm_session {
     double bell_flash_start;
     bool bell_flash_active;
     float bell_flash_alpha;
+
+    /* dynamic colors (OSC 10/11/12/112) */
+    cui_color theme_fg;
+    cui_color theme_bg;
+    cui_color theme_cursor;
+    bool has_cursor_color;
+    cui_color cursor_color;
+    char osc_col_buf[128];
+    size_t osc_col_len;
+
+    /* synchronized output (DECSET 2026) */
+    bool sync_output;
+    char *sync_buf;
+    size_t sync_len, sync_cap;
+    bool sync_waiting;
+    double sync_start_time;
+
+    /* Kitty keyboard protocol (per-screen stack) & xterm modifyOtherKeys */
+    uint8_t kitty_stack[2][16];
+    int kitty_depth[2];
+    int modify_other_keys;
 };
 
 /* ------------------------------------------------------------------------ */
@@ -426,6 +447,7 @@ static void cui__vt_get_cell_abs(const cui_vterm_session *t, int64_t abs_line, i
     out->width = 1;
     out->fg.type = VTERM_COLOR_DEFAULT_FG;
     out->bg.type = VTERM_COLOR_DEFAULT_BG;
+    out->ul.type = VTERM_COLOR_DEFAULT_FG;
     if (col < 0) return;
 
     int64_t screen_top = cui__vt_screen_top_line_id(t);
@@ -677,6 +699,118 @@ static bool cui__vt_parse_osc7_uri(const char *uri, char *out, size_t cap) {
     return true;
 }
 
+static bool cui__vt_parse_hex_chan(const char *s, int len, uint8_t *out) {
+    if (len < 1 || len > 4) return false;
+    uint32_t v = 0;
+    for (int i = 0; i < len; i++) {
+        int d = cui__vt_hex_val(s[i]);
+        if (d < 0) return false;
+        v = (v << 4) | (uint32_t)d;
+    }
+    if (len == 1) *out = (uint8_t)(v * 17u);
+    else if (len == 2) *out = (uint8_t)v;
+    else if (len == 3) *out = (uint8_t)(v >> 4);
+    else *out = (uint8_t)(v >> 8);
+    return true;
+}
+
+static bool cui__vt_parse_osc_color(const char *s, cui_color *out) {
+    if (!s || !*s || !out) return false;
+    if (s[0] == '#') {
+        size_t n = strlen(s + 1);
+        int ch_len = (n == 3) ? 1 : (n == 6) ? 2 : (n == 9) ? 3 : (n == 12) ? 4 : 0;
+        if (ch_len == 0) return false;
+        uint8_t r = 0, g = 0, b = 0;
+        if (!cui__vt_parse_hex_chan(s + 1, ch_len, &r) ||
+            !cui__vt_parse_hex_chan(s + 1 + ch_len, ch_len, &g) ||
+            !cui__vt_parse_hex_chan(s + 1 + ch_len * 2, ch_len, &b)) return false;
+        *out = cui__vt_rgba(r, g, b, 255);
+        return true;
+    }
+    if ((s[0] == 'r' || s[0] == 'R') && (s[1] == 'g' || s[1] == 'G') &&
+        (s[2] == 'b' || s[2] == 'B') && s[3] == ':') {
+        const char *p0 = s + 4;
+        const char *s1 = strchr(p0, '/');
+        if (!s1) return false;
+        const char *p1 = s1 + 1;
+        const char *s2 = strchr(p1, '/');
+        if (!s2) return false;
+        const char *p2 = s2 + 1;
+        uint8_t r = 0, g = 0, b = 0;
+        if (!cui__vt_parse_hex_chan(p0, (int)(s1 - p0), &r) ||
+            !cui__vt_parse_hex_chan(p1, (int)(s2 - p1), &g) ||
+            !cui__vt_parse_hex_chan(p2, (int)strlen(p2), &b)) return false;
+        *out = cui__vt_rgba(r, g, b, 255);
+        return true;
+    }
+    return false;
+}
+
+static uint8_t cui__vt_kitty_flags(const cui_vterm_session *t) {
+    int scr = t->alt_screen ? 1 : 0;
+    return t->kitty_depth[scr] > 0 ? t->kitty_stack[scr][t->kitty_depth[scr] - 1] : 0;
+}
+
+static int cui__vt_on_csi(const char *leader, const long args[], int argcount,
+                          const char *intermed, char command, void *user) {
+    cui_vterm_session *t = (cui_vterm_session *)user;
+    if (!t || intermed != NULL || !leader || leader[1] != '\0') return 0;
+
+    if (command == 'u') {
+        int scr = t->alt_screen ? 1 : 0;
+        if (leader[0] == '?') {
+            char reply[32];
+            int n = snprintf(reply, sizeof reply, "\x1b[?%uu", (unsigned)cui__vt_kitty_flags(t));
+            if (n > 0) cui_vterm_write(t, reply, (size_t)n);
+            return 1;
+        }
+        if (leader[0] == '>') {
+            long flags = (argcount > 0 && !CSI_ARG_IS_MISSING(args[0])) ? CSI_ARG(args[0]) : 0;
+            uint8_t val = (uint8_t)(flags & 0x1F);
+            if (t->kitty_depth[scr] >= 16) {
+                memmove(&t->kitty_stack[scr][0], &t->kitty_stack[scr][1], 15);
+                t->kitty_depth[scr] = 15;
+            }
+            t->kitty_stack[scr][t->kitty_depth[scr]++] = val;
+            return 1;
+        }
+        if (leader[0] == '<') {
+            long n = (argcount > 0 && !CSI_ARG_IS_MISSING(args[0]) && CSI_ARG(args[0]) > 0) ? CSI_ARG(args[0]) : 1;
+            t->kitty_depth[scr] = (n >= t->kitty_depth[scr]) ? 0 : (t->kitty_depth[scr] - (int)n);
+            return 1;
+        }
+        if (leader[0] == '=') {
+            long flags = (argcount > 0 && !CSI_ARG_IS_MISSING(args[0])) ? CSI_ARG(args[0]) : 0;
+            long mode = (argcount > 1 && !CSI_ARG_IS_MISSING(args[1])) ? CSI_ARG(args[1]) : 1;
+            uint8_t cur = cui__vt_kitty_flags(t);
+            uint8_t mask = (uint8_t)(flags & 0x1F);
+            uint8_t next = (mode == 2) ? (uint8_t)(cur | mask)
+                         : (mode == 3) ? (uint8_t)(cur & (uint8_t)~mask)
+                         : mask;
+            if (t->kitty_depth[scr] == 0) t->kitty_depth[scr] = 1;
+            t->kitty_stack[scr][t->kitty_depth[scr] - 1] = next;
+            return 1;
+        }
+    }
+
+    if (command == 'm' && argcount >= 1 && CSI_ARG(args[0]) == 4) {
+        if (leader[0] == '>') {
+            long mode = (argcount >= 2 && !CSI_ARG_IS_MISSING(args[1])) ? CSI_ARG(args[1]) : 0;
+            if (mode < 0) mode = 0;
+            if (mode > 2) mode = 2;
+            t->modify_other_keys = (int)mode;
+            return 1;
+        }
+        if (leader[0] == '?') {
+            char reply[32];
+            int n = snprintf(reply, sizeof reply, "\x1b[>4;%dm", t->modify_other_keys);
+            if (n > 0) cui_vterm_write(t, reply, (size_t)n);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int cui__vt_on_osc(int command, VTermStringFragment frag, void *user) {
     cui_vterm_session *t = (cui_vterm_session *)user;
     if (command == 7) {
@@ -696,6 +830,41 @@ static int cui__vt_on_osc(int command, VTermStringFragment frag, void *user) {
                 if (t->on_cwd) t->on_cwd(t->user, t->cwd);
             }
         }
+        return 1;
+    }
+    if (command == 10 || command == 11 || command == 12) {
+        if (frag.initial) t->osc_col_len = 0;
+        if (frag.str && frag.len > 0) {
+            size_t avail = sizeof(t->osc_col_buf) - 1 - t->osc_col_len;
+            size_t take = frag.len < avail ? frag.len : avail;
+            memcpy(t->osc_col_buf + t->osc_col_len, frag.str, take);
+            t->osc_col_len += take;
+        }
+        t->osc_col_buf[t->osc_col_len] = '\0';
+        if (frag.final) {
+            if (strcmp(t->osc_col_buf, "?") == 0) {
+                cui_color c = (command == 10) ? t->theme_fg
+                            : (command == 11) ? t->theme_bg
+                            : (t->has_cursor_color ? t->cursor_color : t->theme_cursor);
+                char reply[64];
+                int n = snprintf(reply, sizeof reply, "\x1b]%d;rgb:%04x/%04x/%04x\x1b\\",
+                                 command,
+                                 (unsigned)c.r * 0x0101u,
+                                 (unsigned)c.g * 0x0101u,
+                                 (unsigned)c.b * 0x0101u);
+                if (n > 0) cui_vterm_write(t, reply, (size_t)n);
+            } else if (command == 12) {
+                cui_color parsed;
+                if (cui__vt_parse_osc_color(t->osc_col_buf, &parsed)) {
+                    t->cursor_color = parsed;
+                    t->has_cursor_color = true;
+                }
+            }
+        }
+        return 1;
+    }
+    if (command == 112) {
+        if (frag.final) t->has_cursor_color = false;
         return 1;
     }
     if (command != 8) return 0;
@@ -835,6 +1004,7 @@ static int cui__vt_on_settermprop(VTermProp prop, VTermValue *val, void *user) {
                 t->saved_link_cols = 0;
             }
             t->alt_screen = entering;
+            if (!entering) t->kitty_depth[1] = 0;
             cui__vt_sync_row_cont(t);
         }
         t->active_link_id = 0;
@@ -869,6 +1039,9 @@ static int cui__vt_on_settermprop(VTermProp prop, VTermValue *val, void *user) {
         break;
     case VTERM_PROP_FOCUSREPORT:
         t->focus_report = val->boolean != 0;
+        break;
+    case VTERM_PROP_SYNC_OUTPUT:
+        t->sync_output = val->boolean != 0;
         break;
     default:
         break;
@@ -959,6 +1132,7 @@ static int cui__vt_on_sb_popline(int cols, VTermScreenCell *cells, void *user) {
         cells[c].width = 1;
         cells[c].fg.type = VTERM_COLOR_DEFAULT_FG;
         cells[c].bg.type = VTERM_COLOR_DEFAULT_BG;
+        cells[c].ul.type = VTERM_COLOR_DEFAULT_FG;
     }
 
     if (t->link_grid && t->link_grid_rows > 0 && t->link_grid_cols > 0) {
@@ -1055,6 +1229,7 @@ static const VTermSelectionCallbacks cui__vt_selection_cbs = {
 };
 
 static const VTermStateFallbacks cui__vt_fallbacks = {
+    .csi = cui__vt_on_csi,
     .osc = cui__vt_on_osc
 };
 
@@ -1137,6 +1312,9 @@ cui_vterm_session *cui_vterm_create(const cui_vterm_desc *desc) {
     t->cursor_visible = true;
     t->cursor_shape = VTERM_PROP_CURSORSHAPE_BLOCK;
     t->match_current = -1;
+    t->theme_bg = cui__vt_rgb(0x111215);
+    t->theme_fg = cui__vt_rgb(0xe4e4e7);
+    t->theme_cursor = cui__vt_rgb(0xe4e4e7);
     vterm_screen_reset(t->screen, 1);
     cui__vt_sync_row_cont(t);
     cui__vt_sync_cursor(t);
@@ -1169,6 +1347,7 @@ void cui_vterm_destroy(cui_vterm_session *t) {
     free(t->pending_clipboard);
     free(t->search_query);
     free(t->matches);
+    free(t->sync_buf);
     free(t);
 }
 
@@ -1219,6 +1398,16 @@ bool cui_vterm_restart(cui_vterm_session *t, const cui_vterm_desc *desc) {
     t->focus_report = false;
     t->alt_screen = false;
     t->reverse_screen = false;
+    t->has_cursor_color = false;
+    t->osc_col_len = 0;
+    t->osc_col_buf[0] = '\0';
+    t->sync_output = false;
+    t->sync_len = 0;
+    t->sync_waiting = false;
+    t->sync_start_time = 0.0;
+    t->kitty_depth[0] = 0;
+    t->kitty_depth[1] = 0;
+    t->modify_other_keys = 0;
     t->cursor_visible = true;
     t->cursor_shape = VTERM_PROP_CURSORSHAPE_BLOCK;
     vterm_screen_reset(t->screen, 1);
@@ -1262,9 +1451,93 @@ bool cui_vterm_restart_keep_screen(cui_vterm_session *t, const cui_vterm_desc *d
     t->bell_pending = false;
     t->mouse_mode = VTERM_PROP_MOUSE_NONE;
     t->focus_report = false;
+    t->has_cursor_color = false;
+    t->osc_col_len = 0;
+    t->osc_col_buf[0] = '\0';
+    t->sync_output = false;
+    t->sync_len = 0;
+    t->sync_waiting = false;
+    t->sync_start_time = 0.0;
+    t->kitty_depth[0] = 0;
+    t->kitty_depth[1] = 0;
+    t->modify_other_keys = 0;
     cui__vt_sync_row_cont(t);
     cui__vt_sync_cursor(t);
     return cui__vt_spawn_pty_from_saved(t);
+}
+
+static size_t cui__vt_find_last_seq(const char *buf, size_t len, const char *seq, size_t seq_len) {
+    if (!buf || !seq || seq_len == 0 || len < seq_len) return (size_t)-1;
+    for (size_t i = len - seq_len + 1; i > 0; i--) {
+        if (buf[i - 1] == seq[0] && memcmp(buf + i - 1, seq, seq_len) == 0) return i - 1;
+    }
+    return (size_t)-1;
+}
+
+static bool cui__vt_flush_sync(cui_vterm_session *t) {
+    if (!t || !t->vt || t->sync_len == 0) {
+        if (t) { t->sync_waiting = false; t->sync_start_time = 0.0; }
+        return false;
+    }
+    vterm_input_write(t->vt, t->sync_buf, t->sync_len);
+    cui__vt_sync_cursor(t);
+    t->sync_len = 0;
+    t->sync_waiting = false;
+    t->sync_start_time = 0.0;
+    return true;
+}
+
+static bool cui__vt_ingest_pty(cui_vterm_session *t, const char *buf, size_t len, bool force_flush) {
+    static const char sync_on[] = "\x1b[?2026h";
+    static const char sync_off[] = "\x1b[?2026l";
+    const size_t sync_cap_max = 1024u * 1024u;
+
+    bool check_sync = (t->sync_len > 0) || (memchr(buf, 0x1b, len) != NULL);
+    if (!check_sync) {
+        vterm_input_write(t->vt, buf, len);
+        cui__vt_sync_cursor(t);
+        return true;
+    }
+
+    if (t->sync_len == 0 && cui__vt_find_last_seq(buf, len, sync_on, 8) == (size_t)-1) {
+        vterm_input_write(t->vt, buf, len);
+        cui__vt_sync_cursor(t);
+        return true;
+    }
+
+    if (t->sync_len + len > t->sync_cap) {
+        size_t nc = t->sync_cap ? t->sync_cap * 2 : 16384;
+        while (nc < t->sync_len + len) nc *= 2;
+        char *nb = (char *)realloc(t->sync_buf, nc);
+        if (!nb) {
+            cui__vt_flush_sync(t);
+            vterm_input_write(t->vt, buf, len);
+            cui__vt_sync_cursor(t);
+            return true;
+        }
+        t->sync_buf = nb;
+        t->sync_cap = nc;
+    }
+    memcpy(t->sync_buf + t->sync_len, buf, len);
+    t->sync_len += len;
+
+    size_t last_on = cui__vt_find_last_seq(t->sync_buf, t->sync_len, sync_on, 8);
+    size_t last_off = cui__vt_find_last_seq(t->sync_buf, t->sync_len, sync_off, 8);
+    bool open_block = (last_on != (size_t)-1) && (last_off == (size_t)-1 || last_on > last_off);
+    if (open_block && !force_flush && t->sync_len < sync_cap_max) {
+        bool fed_prefix = false;
+        if (last_on > 0) {
+            vterm_input_write(t->vt, t->sync_buf, last_on);
+            cui__vt_sync_cursor(t);
+            memmove(t->sync_buf, t->sync_buf + last_on, t->sync_len - last_on);
+            t->sync_len -= last_on;
+            fed_prefix = true;
+        }
+        t->sync_waiting = true;
+        return fed_prefix;
+    }
+
+    return cui__vt_flush_sync(t);
 }
 
 bool cui_vterm_poll(cui_vterm_session *t) {
@@ -1278,12 +1551,11 @@ bool cui_vterm_poll(cui_vterm_session *t) {
         if (cui__vt_pty_drain(t->pty, &buf, &len, &exited, &code)) {
             if (buf && len > 0) {
                 if (t->on_output) t->on_output(t->user, buf, len);
-                vterm_input_write(t->vt, buf, len);
-                cui__vt_sync_cursor(t);
-                changed = true;
+                if (cui__vt_ingest_pty(t, buf, len, exited)) changed = true;
             }
             free(buf);
             if (exited && !t->exited) {
+                if (cui__vt_flush_sync(t)) changed = true;
                 t->exited = true;
                 t->exit_code = code;
                 changed = true;
@@ -1386,6 +1658,16 @@ void cui_vterm_reset(cui_vterm_session *t, bool hard) {
         t->reverse_screen = false;
         t->mouse_mode = VTERM_PROP_MOUSE_NONE;
         t->focus_report = false;
+        t->has_cursor_color = false;
+        t->osc_col_len = 0;
+        t->osc_col_buf[0] = '\0';
+        t->sync_output = false;
+        t->sync_len = 0;
+        t->sync_waiting = false;
+        t->sync_start_time = 0.0;
+        t->kitty_depth[0] = 0;
+        t->kitty_depth[1] = 0;
+        t->modify_other_keys = 0;
         t->cursor_visible = true;
         t->cursor_shape = VTERM_PROP_CURSORSHAPE_BLOCK;
         t->scroll_offset = 0;
@@ -2075,13 +2357,32 @@ static void cui__vt_handle_keyboard(cui_ctx *ui, cui_vterm_session *t, const cui
         { CUI_KEY_F11, VTERM_KEY_FUNCTION(11) }, { CUI_KEY_F12, VTERM_KEY_FUNCTION(12) },
     };
 
+    uint8_t kitty = cui__vt_kitty_flags(t);
+    int xmod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+
     for (size_t i = 0; i < sizeof(special_keys) / sizeof(special_keys[0]); i++) {
         int count = cui_key_press_count(ui, special_keys[i].ck);
         if (count <= 0) continue;
         /* Leave Ctrl+Tab to the host app for switching documents/tabs */
         if (special_keys[i].ck == CUI_KEY_TAB && ctrl) continue;
+        uint32_t csiu_cp = 0;
+        if (special_keys[i].ck == CUI_KEY_ESCAPE && (kitty & 1)) csiu_cp = 27;
+        else if (special_keys[i].ck == CUI_KEY_ENTER && xmod > 1) csiu_cp = 13;
+        else if (special_keys[i].ck == CUI_KEY_BACKSPACE && xmod > 1) csiu_cp = 127;
+        else if (special_keys[i].ck == CUI_KEY_TAB && (ctrl || alt)) csiu_cp = 9;
         for (int k = 0; k < count; k++) {
-            vterm_keyboard_key(t->vt, special_keys[i].vk, vmod);
+            if (csiu_cp != 0 && (kitty & 1)) {
+                char seq[32];
+                int n = (xmod > 1) ? snprintf(seq, sizeof seq, "\x1b[%u;%du", csiu_cp, xmod)
+                                   : snprintf(seq, sizeof seq, "\x1b[%uu", csiu_cp);
+                if (n > 0) cui_vterm_write(t, seq, (size_t)n);
+            } else if (csiu_cp != 0 && csiu_cp != 27 && t->modify_other_keys >= 1) {
+                char seq[32];
+                int n = snprintf(seq, sizeof seq, "\x1b[27;%d;%u~", xmod, csiu_cp);
+                if (n > 0) cui_vterm_write(t, seq, (size_t)n);
+            } else {
+                vterm_keyboard_key(t->vt, special_keys[i].vk, vmod);
+            }
         }
         cui_key_consume(ui, special_keys[i].ck);
         any_sent = true;
@@ -2100,7 +2401,17 @@ static void cui__vt_handle_keyboard(cui_ctx *ui, cui_vterm_session *t, const cui
             if (count <= 0) continue;
             uint32_t ch = (uint32_t)('a' + (k - CUI_KEY_A));
             for (int r = 0; r < count; r++) {
-                vterm_keyboard_unichar(t->vt, ch, vmod);
+                if (kitty & 1) {
+                    char seq[32];
+                    int n = snprintf(seq, sizeof seq, "\x1b[%u;%du", ch, xmod);
+                    if (n > 0) cui_vterm_write(t, seq, (size_t)n);
+                } else if (t->modify_other_keys >= 2 && shift) {
+                    char seq[32];
+                    int n = snprintf(seq, sizeof seq, "\x1b[27;%d;%u~", xmod, (uint32_t)('A' + (k - CUI_KEY_A)));
+                    if (n > 0) cui_vterm_write(t, seq, (size_t)n);
+                } else {
+                    vterm_keyboard_unichar(t->vt, ch, vmod);
+                }
             }
             cui_key_consume(ui, (cui_key)k);
             any_sent = true;
@@ -2140,7 +2451,16 @@ static void cui__vt_handle_keyboard(cui_ctx *ui, cui_vterm_session *t, const cui
             int count = cui_key_press_count(ui, (cui_key)k);
             if (count <= 0) continue;
             uint32_t ch = (uint32_t)((shift ? 'A' : 'a') + (k - CUI_KEY_A));
-            for (int r = 0; r < count; r++) vterm_keyboard_unichar(t->vt, ch, VTERM_MOD_ALT);
+            uint32_t lower_ch = (uint32_t)('a' + (k - CUI_KEY_A));
+            for (int r = 0; r < count; r++) {
+                if (kitty & 1) {
+                    char seq[32];
+                    int n = snprintf(seq, sizeof seq, "\x1b[%u;%du", lower_ch, xmod);
+                    if (n > 0) cui_vterm_write(t, seq, (size_t)n);
+                } else {
+                    vterm_keyboard_unichar(t->vt, ch, VTERM_MOD_ALT);
+                }
+            }
             cui_key_consume(ui, (cui_key)k);
             any_sent = true;
         }
@@ -3003,13 +3323,14 @@ static void cui__vt_paint(cui_ctx *ui, cui_rect r, void *user) {
         eff_shape = t->cursor_shape;
     }
 
+    cui_color cursor_col = t->has_cursor_color ? t->cursor_color : th->cursor;
     bool block_cursor_fill = show_cursor && p->focused && cursor_lit && eff_shape == VTERM_PROP_CURSORSHAPE_BLOCK;
     if (block_cursor_fill) {
         VTermScreenCell ccell;
         cui__vt_get_cell_abs(t, screen_top + t->cursor_row, t->cursor_col, &ccell);
         float cur_w = (ccell.width == 2 ? 2.0f : 1.0f) * cw;
         cui_draw_rect(ui, (cui_rect){ x0 + (float)t->cursor_col * cw, y0 + (float)t->cursor_row * ch, cur_w, ch },
-                      CUI_CORNERS(1.5f), th->cursor);
+                      CUI_CORNERS(1.5f), cursor_col);
     }
 
     /* Pass 2: glyphs, bold/italic/underline/strikethrough */
@@ -3031,6 +3352,7 @@ static void cui__vt_paint(cui_ctx *ui, cui_rect r, void *user) {
             cui_color bg = cui__vt_resolve_vcolor(th, &cell.bg, false, false, &def_bg);
             bool rev = cell.attrs.reverse != 0;
             if (rev) { cui_color tmp = fg; fg = bg; bg = tmp; }
+            if (cell.attrs.dim) fg = cui_mix(fg, bg, 0.38f);
             if (th->minimum_contrast > 0.0f) fg = cui__vt_enforce_contrast(fg, bg, th->minimum_contrast);
             if (cell.attrs.blink) fg = cui_alpha(fg, 0.85f);
 
@@ -3071,13 +3393,17 @@ static void cui__vt_paint(cui_ctx *ui, cui_rect r, void *user) {
 
             if (cell.attrs.underline != VTERM_UNDERLINE_OFF && !cell.attrs.conceal) {
                 float uy = ry + ch - 2.0f;
+                cui_color ul_col = fg;
+                if (!VTERM_COLOR_IS_DEFAULT_FG(&cell.ul)) {
+                    ul_col = cui__vt_resolve_vcolor(th, &cell.ul, true, false, NULL);
+                }
                 if (cell.attrs.underline == VTERM_UNDERLINE_SINGLE) {
-                    cui_draw_rect(ui, (cui_rect){ cx, uy, cell_px_w, 1.0f }, CUI_CORNERS(0), fg);
+                    cui_draw_rect(ui, (cui_rect){ cx, uy, cell_px_w, 1.0f }, CUI_CORNERS(0), ul_col);
                 } else if (cell.attrs.underline == VTERM_UNDERLINE_DOUBLE) {
-                    cui_draw_rect(ui, (cui_rect){ cx, uy - 1.5f, cell_px_w, 1.0f }, CUI_CORNERS(0), fg);
-                    cui_draw_rect(ui, (cui_rect){ cx, uy + 0.5f, cell_px_w, 1.0f }, CUI_CORNERS(0), fg);
+                    cui_draw_rect(ui, (cui_rect){ cx, uy - 1.5f, cell_px_w, 1.0f }, CUI_CORNERS(0), ul_col);
+                    cui_draw_rect(ui, (cui_rect){ cx, uy + 0.5f, cell_px_w, 1.0f }, CUI_CORNERS(0), ul_col);
                 } else if (cell.attrs.underline == VTERM_UNDERLINE_CURLY) {
-                    cui__vt_draw_curly(ui, cx, uy - 0.5f, cell_px_w, fg);
+                    cui__vt_draw_curly(ui, cx, uy - 0.5f, cell_px_w, ul_col);
                 }
             }
             if (cell.attrs.strike && !cell.attrs.conceal) {
@@ -3109,15 +3435,15 @@ static void cui__vt_paint(cui_ctx *ui, cui_rect r, void *user) {
         float cy = y0 + (float)t->cursor_row * ch;
         if (!p->focused) {
             cui_draw_rect_border(ui, (cui_rect){ cx, cy, cur_w, ch }, CUI_CORNERS(1.5f),
-                                 cui__vt_rgba(0, 0, 0, 0), cui_alpha(th->cursor, 0.75f), 1.0f);
+                                 cui__vt_rgba(0, 0, 0, 0), cui_alpha(cursor_col, 0.75f), 1.0f);
         } else if (cursor_lit) {
             if (eff_shape == VTERM_PROP_CURSORSHAPE_BAR_LEFT) {
                 float bw = p->cursor_width > 0.0f ? p->cursor_width : 2.0f;
                 if (bw < 1.0f) bw = 1.0f;
                 if (bw > cw) bw = cw;
-                cui_draw_rect(ui, (cui_rect){ cx, cy + 1.0f, bw, ch - 2.0f }, CUI_CORNERS(1), th->cursor);
+                cui_draw_rect(ui, (cui_rect){ cx, cy + 1.0f, bw, ch - 2.0f }, CUI_CORNERS(1), cursor_col);
             } else if (eff_shape == VTERM_PROP_CURSORSHAPE_UNDERLINE) {
-                cui_draw_rect(ui, (cui_rect){ cx, cy + ch - 2.0f, cur_w, 2.0f }, CUI_CORNERS(1), th->cursor);
+                cui_draw_rect(ui, (cui_rect){ cx, cy + ch - 2.0f, cur_w, 2.0f }, CUI_CORNERS(1), cursor_col);
             }
         }
     }
@@ -3176,10 +3502,26 @@ cui_vterm_result cui_vterm_ex(cui_ctx *ui, const char *id, cui_vterm_session *t,
     memset(&res, 0, sizeof res);
     res.search_current = -1;
 
+    cui__vt_resolved_theme resolved_theme = cui__vt_resolve_theme(ui, opts->theme);
+
     if (t) {
+        t->theme_fg = resolved_theme.fg;
+        t->theme_bg = resolved_theme.bg;
+        t->theme_cursor = resolved_theme.cursor;
         t->bell_frame = false;
         t->title_changed = false;
         cui_vterm_poll(t);
+        if (t->sync_waiting) {
+            double now = cui_time(ui);
+            if (t->sync_start_time == 0.0) t->sync_start_time = now;
+            if (now - t->sync_start_time >= 0.05) {
+                cui__vt_flush_sync(t);
+            } else {
+                cui_request_wakeup(ui, 0.05f);
+            }
+        } else {
+            t->sync_start_time = 0.0;
+        }
         if (t->pending_clipboard) {
             if (opts->allow_osc52) cui_clipboard_set(ui, t->pending_clipboard);
             free(t->pending_clipboard);
@@ -3215,7 +3557,7 @@ cui_vterm_result cui_vterm_ex(cui_ctx *ui, const char *id, cui_vterm_session *t,
     cui__vt_paint_data pd;
     memset(&pd, 0, sizeof pd);
     pd.term = t;
-    pd.theme = cui__vt_resolve_theme(ui, opts->theme);
+    pd.theme = resolved_theme;
     pd.font = font;
     pd.font_bold = opts->font_bold;
     pd.font_italic = opts->font_italic;

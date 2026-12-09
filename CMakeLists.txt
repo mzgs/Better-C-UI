@@ -285,7 +285,7 @@ elseif(CUI_BACKEND STREQUAL "glfw")
 endif()
 configure_file(cmake/cuiConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/cuiConfig.cmake @ONLY)
 write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/cuiConfigVersion.cmake COMPATIBILITY SameMajorVersion)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/cuiConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/cuiConfigVersion.cmake cmake/CuiApp.cmake cmake/FindTreeSitter.cmake cmake/FindMPV.cmake cmake/FindVTerm.cmake
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/cuiConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/cuiConfigVersion.cmake cmake/CuiApp.cmake cmake/FindTreeSitter.cmake cmake/FindMPV.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/cui)
 
 # pkg-config

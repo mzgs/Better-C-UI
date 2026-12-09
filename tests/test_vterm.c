@@ -1056,6 +1056,225 @@ static void test_vterm_shift_click_selection(void) {
     cui_destroy(ui);
 }
 
+static void test_vterm_rep_eol_no_premature_wrap(void) {
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.no_pty = true;
+    d.cols = 20;
+    d.rows = 6;
+    cui_vterm_session *t = cui_vterm_create(&d);
+    CHECK(t != NULL, "create headless vterm for REP test");
+
+    /* Leading REP with no prior graphic char must be a safe no-op. */
+    cui_vterm_feed(t, "\x1b[5b", 4);
+    int cr = -1, cc = -1;
+    cui_vterm_cursor_pos(t, &cr, &cc, NULL);
+    CHECK(cr == 0 && cc == 0, "REP without prior graphic char leaves cursor at (0,0)");
+
+    /* Fill cols 0..18 via 'A' + REP 18, then write 'Z' at col 19 followed by CRLF.
+     * Before the libvterm REP fix, REP 18 prematurely set at_phantom at col 19,
+     * pushing 'Z' onto row 1 and row 1's text onto row 2. */
+    const char *seq =
+        "A\x1b[18bZ\r\n"
+        "B\x1b[18bY\r\n"
+        "C\x1b[19bX\r\n"
+        "D\x1b[999999b\r\n";
+    cui_vterm_feed(t, seq, strlen(seq));
+
+    char *l0 = cui_vterm_get_line_text(t, 0);
+    char *l1 = cui_vterm_get_line_text(t, 1);
+    char *l2 = cui_vterm_get_line_text(t, 2);
+    char *l3 = cui_vterm_get_line_text(t, 3);
+    char *l4 = cui_vterm_get_line_text(t, 4);
+    CHECK(l0 && strcmp(l0, "AAAAAAAAAAAAAAAAAAAZ") == 0, "REP to cols-1 allows final char on row 0 without wrapping");
+    CHECK(l1 && strcmp(l1, "BBBBBBBBBBBBBBBBBBBY") == 0, "next row after REP+(cols-1)+CRLF stays on row 1 (no blank gap)");
+    CHECK(l2 && strcmp(l2, "CCCCCCCCCCCCCCCCCCCC") == 0, "REP filling through cols-1 fills row 2 cleanly");
+    CHECK(l3 && strcmp(l3, "X") == 0, "char after full-width REP wraps cleanly onto row 3");
+    CHECK(l4 && strcmp(l4, "DDDDDDDDDDDDDDDDDDDD") == 0, "huge REP count clamps safely to row width");
+    free(l0); free(l1); free(l2); free(l3); free(l4);
+
+    /* Wide (2-column) character REP: 9*2=18 cols via REP 8, then final wide char at cols 18..19. */
+    cui_vterm_clear(t, true);
+    const char *wseq = "\xe4\xb8\xad\x1b[8b\xe6\x96\x87\r\nOK";
+    cui_vterm_feed(t, wseq, strlen(wseq));
+    char *w0 = cui_vterm_get_line_text(t, 0);
+    char *w1 = cui_vterm_get_line_text(t, 1);
+    CHECK(w0 && strstr(w0, "\xe6\x96\x87") != NULL, "wide char after wide REP to cols-2 stays on row 0");
+    CHECK(w1 && strcmp(w1, "OK") == 0, "following row after wide REP stays on row 1");
+    free(w0); free(w1);
+
+    cui_vterm_destroy(t);
+}
+
+static void test_vterm_parser_safety_sgr_unicode(void) {
+    cui_sw_renderer *sw = cui_sw_create();
+    cui_ctx *ui = cui_create(&(cui_ctx_desc){ .renderer = cui_sw_iface(sw) });
+    CHECK(ui != NULL, "create sw cui_ctx for parser/sgr/unicode tests");
+    const int pw = 320, ph = 120;
+    cui_set_viewport(ui, (float)pw, (float)ph, 1.0f);
+
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.no_pty = true;
+    d.cols = 40;
+    d.rows = 6;
+    cui_vterm_session *t = cui_vterm_create(&d);
+    CHECK(t != NULL, "create headless vterm for safety tests");
+
+    /* 1. >16 CSI args (both ; and :), huge CSI/OSC numbers, truncated SGR, ESC+NUL in OSC */
+    const char *fuzz_seqs[] = {
+        "\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22m",
+        "\x1b[38:2:0:1:2:3:4:5:6:7:8:9:10:11:12:13:14:15:16:17:18m",
+        "\x1b[9999999999999999999999999m",
+        "\x1b]999999999999999999999;ignored\x07",
+        "\x1b[38m\x1b[48m\x1b[58m\x1b[38;2;1m\x1b[38;5m\x1b[4:m",
+        "\x1b[0mSAFE"
+    };
+    for (size_t i = 0; i < sizeof(fuzz_seqs) / sizeof(fuzz_seqs[0]); i++) {
+        cui_vterm_feed(t, fuzz_seqs[i], strlen(fuzz_seqs[i]));
+    }
+    /* Chunk ending with ESC + NUL inside OSC must not underflow string_len */
+    const char osc_esc_nul[] = "\x1b]7;\x1b\x00";
+    cui_vterm_feed(t, osc_esc_nul, sizeof(osc_esc_nul) - 1);
+    cui_vterm_feed(t, "\x07!", 2);
+
+    char *l0 = cui_vterm_get_line_text(t, 0);
+    CHECK(l0 && strcmp(l0, "SAFE!") == 0, "parser survives >16 CSI args, overflow, truncated SGR, and ESC+NUL in OSC");
+    free(l0);
+
+    /* 2. Colon RGB (38:2::R:G:B & 48:2::R:G:B), SGR 2 dim, SGR 58/59 underline color */
+    cui_vterm_clear(t, true);
+    const char *sgr_seq =
+        "\x1b[48:2::240:40:20m  \x1b[0m"
+        "\x1b[38:2::20:220:40;2;4:3;58:2::40:120:250mXX\x1b[22;59;0m";
+    cui_vterm_feed(t, sgr_seq, strlen(sgr_seq));
+
+    cui_vterm_theme dark = cui_vterm_theme_preset(CUI_VTERM_THEME_DARK);
+    for (int f = 0; f < 2; f++) {
+        cui_begin_frame(ui, 1.0f / 60.0f);
+        cui_vterm(ui, "vt-sgr", t, .theme = &dark, .border = -1.0f, .radius = -1.0f, .pad_x = -1.0f, .pad_y = -1.0f);
+        cui_end_frame(ui);
+    }
+
+    uint8_t *px = (uint8_t *)calloc((size_t)(pw * ph) * 4u, 1);
+    CHECK(px != NULL, "alloc sw framebuffer");
+    cui_sw_render(sw, cui_get_draw_data(ui), px, pw, ph, pw * 4, CUI_SW_RGBA);
+    bool saw_colon_bg = false, saw_ul_blue = false;
+    for (int y = 0; y < ph; y++) {
+        for (int x = 0; x < pw; x++) {
+            const uint8_t *p = px + (size_t)(y * pw + x) * 4;
+            if (p[0] > 220 && p[1] < 60 && p[2] < 40) saw_colon_bg = true;
+            if (p[2] > 200 && p[0] < 80 && p[1] > 80 && p[1] < 160) saw_ul_blue = true;
+        }
+    }
+    free(px);
+    CHECK(saw_colon_bg, "ISO-8613-6 colon RGB background (48:2::R:G:B) renders expected red");
+    CHECK(saw_ul_blue, "SGR 58 colon RGB underline color (58:2::R:G:B) renders expected blue");
+
+    /* 3. Unicode 17.0.0 widths: modern wide emojis (U+1FA96, U+1FAE0) and combining VS16 (U+FE0F) */
+    cui_vterm_clear(t, true);
+    const char *uni_seq = "\xf0\x9f\xaa\x96\xf0\x9f\xab\xa0" "A\xef\xb8\x8f" "B";
+    cui_vterm_feed(t, uni_seq, strlen(uni_seq));
+    int cr = -1, cc = -1;
+    cui_vterm_cursor_pos(t, &cr, &cc, NULL);
+    CHECK(cr == 0 && cc == 6, "Unicode 17 wide emojis advance 2 cols each and VS16 combines with width 0");
+
+    cui_vterm_destroy(t);
+    cui_destroy(ui);
+    cui_sw_destroy(sw);
+}
+
+static void test_vterm_modern_tui_protocols(void) {
+    cui_ctx *ui = cui_create(NULL);
+    CHECK(ui != NULL, "create cui_ctx for modern TUI protocol tests");
+    cui_set_viewport(ui, 640.0f, 320.0f, 1.0f);
+
+    test_sink sink;
+    memset(&sink, 0, sizeof sink);
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.no_pty = true;
+    d.cols = 60;
+    d.rows = 12;
+    d.user = &sink;
+    d.on_input = sink_input;
+    cui_vterm_session *t = cui_vterm_create(&d);
+    CHECK(t != NULL, "create headless vterm for protocol tests");
+
+    cui_vterm_theme light = cui_vterm_theme_preset(CUI_VTERM_THEME_LIGHT);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-proto", t, .theme = &light);
+    cui_end_frame(ui);
+    cui_set_focus(ui, cui_make_id(ui, "vt-proto"));
+
+    /* 1. OSC 10 / 11 / 12 queries and OSC 12 / 112 cursor color set/reset */
+    cui_vterm_feed(t, "\x1b]10;?\x07\x1b]11;?\x07", 14);
+    CHECK(strstr(sink.out, "\x1b]10;rgb:1818/1818/1b1b\x1b\\") != NULL, "OSC 10;? replies with active theme fg");
+    CHECK(strstr(sink.out, "\x1b]11;rgb:fafa/fafa/fafa\x1b\\") != NULL, "OSC 11;? replies with active theme bg");
+
+    sink.out_len = 0; sink.out[0] = '\0';
+    cui_vterm_feed(t, "\x1b]12;#fab283\x07\x1b]12;?\x07", 20);
+    CHECK(strstr(sink.out, "\x1b]12;rgb:fafa/b2b2/8383\x1b\\") != NULL, "OSC 12 sets cursor color and replies to OSC 12;?");
+
+    sink.out_len = 0; sink.out[0] = '\0';
+    cui_vterm_feed(t, "\x1b]112\x07\x1b]12;?\x07", 13);
+    CHECK(strstr(sink.out, "\x1b]12;rgb:1818/1818/1b1b\x1b\\") != NULL, "OSC 112 resets cursor color back to theme cursor");
+
+    /* 2. DECSET 2026 synchronized output + DECRQM */
+    sink.out_len = 0; sink.out[0] = '\0';
+    cui_vterm_feed(t, "\x1b[?2026$p\x1b[?2026h\x1b[?2026$p\x1b[?2026l\x1b[?2026$p", 43);
+    CHECK(strstr(sink.out, "\x1b[?2026;2$y\x1b[?2026;1$y\x1b[?2026;2$y") != NULL, "DECSET 2026 toggles and answers DECRQM");
+
+    /* 3. Kitty keyboard protocol stack + key encoding (Shift+Enter, Escape, Ctrl+X) */
+    sink.out_len = 0; sink.out[0] = '\0';
+    cui_vterm_feed(t, "\x1b[?u\x1b[>1u\x1b[?u", 13);
+    CHECK(strcmp(sink.out, "\x1b[?0u\x1b[?1u") == 0, "Kitty keyboard query/push replies ?0u then ?1u");
+
+    sink.out_len = 0; sink.out[0] = '\0';
+    cui_input_key(ui, CUI_KEY_ENTER, true, CUI_MOD_SHIFT);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-proto", t, .theme = &light);
+    cui_end_frame(ui);
+    cui_input_key(ui, CUI_KEY_ENTER, false, 0);
+    CHECK(strcmp(sink.out, "\x1b[13;2u") == 0, "Shift+Enter encodes as CSI 13;2u under Kitty keyboard flag 1");
+
+    sink.out_len = 0; sink.out[0] = '\0';
+    cui_input_key(ui, CUI_KEY_ESCAPE, true, 0);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-proto", t, .theme = &light);
+    cui_end_frame(ui);
+    cui_input_key(ui, CUI_KEY_ESCAPE, false, 0);
+    CHECK(strcmp(sink.out, "\x1b[27u") == 0, "Escape encodes as CSI 27u under Kitty keyboard flag 1");
+
+    sink.out_len = 0; sink.out[0] = '\0';
+    cui_input_key(ui, CUI_KEY_X, true, CUI_MOD_CTRL);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-proto", t, .theme = &light);
+    cui_end_frame(ui);
+    cui_input_key(ui, CUI_KEY_X, false, 0);
+    CHECK(strcmp(sink.out, "\x1b[120;5u") == 0, "Ctrl+X encodes as CSI 120;5u under Kitty keyboard flag 1");
+
+    sink.out_len = 0; sink.out[0] = '\0';
+    cui_vterm_feed(t, "\x1b[<1u\x1b[?u", 9);
+    CHECK(strcmp(sink.out, "\x1b[?0u") == 0, "Kitty keyboard pop restores ?0u");
+
+    /* 4. xterm modifyOtherKeys (CSI >4;1m / CSI ?4m) and Shift+Enter */
+    sink.out_len = 0; sink.out[0] = '\0';
+    cui_vterm_feed(t, "\x1b[>4;1m\x1b[?4m", 12);
+    CHECK(strcmp(sink.out, "\x1b[>4;1m") == 0, "modifyOtherKeys set/query replies >4;1m");
+
+    sink.out_len = 0; sink.out[0] = '\0';
+    cui_input_key(ui, CUI_KEY_ENTER, true, CUI_MOD_SHIFT);
+    cui_begin_frame(ui, 1.0f / 60.0f);
+    cui_vterm(ui, "vt-proto", t, .theme = &light);
+    cui_end_frame(ui);
+    cui_input_key(ui, CUI_KEY_ENTER, false, 0);
+    CHECK(strcmp(sink.out, "\x1b[27;2;13~") == 0, "Shift+Enter encodes as CSI 27;2;13~ under modifyOtherKeys=1");
+
+    cui_vterm_destroy(t);
+    cui_destroy(ui);
+}
+
 int main(void) {
     test_core_input_apis();
     test_vterm_vt_scrollback_search_selection();
@@ -1065,6 +1284,9 @@ int main(void) {
     test_vterm_plain_text_links();
     test_vterm_extras_osc7_screen_history_cursor();
     test_vterm_shift_click_selection();
+    test_vterm_rep_eol_no_premature_wrap();
+    test_vterm_parser_safety_sgr_unicode();
+    test_vterm_modern_tui_protocols();
 #ifndef _WIN32
     test_vterm_posix_pty();
 #endif

@@ -113,11 +113,9 @@ CUI_RENDERER=software ./build-video/tests/cui_mpv_smoke tests/fixtures/video-tra
 
 ## Optional libvterm terminal
 
-Enable `CUI_VTERM=ON`, include `<cui/cui_vterm.h>` and link `cui::vterm`. This separate static add-on links an app-supplied **libvterm** (`0.3+`); CUI never links libvterm into the core. CMake discovers `VTERM_INCLUDE_DIR` and `VTERM_LIBRARY` via pkg-config or standard search paths, or reuses an already-defined `VTerm::VTerm` target (such as from `FetchContent`). Installed consumers use `find_package(cui REQUIRED COMPONENTS vterm)` or pkg-config `cui-vterm`.
+Enable `CUI_VTERM=ON`, include `<cui/cui_vterm.h>` and link `cui::vterm`. This separate static add-on bundles a vendored **libvterm** under `addons/vterm/libvterm/` so no external libvterm installation is required; CUI never links libvterm into the core. Installed consumers use `find_package(cui REQUIRED COMPONENTS vterm)` or pkg-config `cui-vterm`.
 
 ```sh
-# macOS: brew install libvterm
-# Debian/Ubuntu: sudo apt install libvterm-dev
 cmake -S . -B build-vterm -DCMAKE_BUILD_TYPE=Debug -DCUI_VTERM=ON
 cmake --build build-vterm --parallel
 ./build-vterm/examples/terminal
