@@ -1008,10 +1008,10 @@ static void cui__edf_keys(cui__edf *f) {
     cui__edf_move_keys(f, &vmove, &vpage);
     /* clipboard: without a selection, copy and cut take the whole line */
     int s0 = CUI_MIN(e->cursor, e->anchor), s1 = CUI_MAX(e->cursor, e->anchor);
-    if (f->prim && (cui_key_pressed(ui, CUI_KEY_C) || cui_key_pressed(ui, CUI_KEY_X))) {
+    if (f->prim && ui->platform.set_clipboard && (cui_key_pressed(ui, CUI_KEY_C) || cui_key_pressed(ui, CUI_KEY_X))) {
         int a = s0, b = s1;
         if (a == b) cui__ed_line_at(E, a, &a, &b);
-        if (b > a && ui->platform.set_clipboard) ui->platform.set_clipboard(ui->platform.user, cui__frame_strdup(ui, E->buf + a, b - a));
+        if (b > a) ui->platform.set_clipboard(ui->platform.user, cui__frame_strdup(ui, E->buf + a, b - a));
         if (cui_key_pressed(ui, CUI_KEY_X) && b > a) cui__ed_replace(E, a, b, "", 0, 3);
     }
     if (!E->ro) cui__edf_edit_keys(f);

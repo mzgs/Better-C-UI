@@ -498,7 +498,7 @@ int cui_regex_search(const char *pattern, int flags, const char *text, int len, 
     memset(&M, 0, sizeof M);
     M.R = &R; M.s = text; M.len = len;
     for (int i = CUI_MAX(0, from); i <= len; i++) {
-        if (i > from && i < len && ((unsigned char)text[i] & 0xC0) == 0x80) continue;   /* start at whole characters */
+        if (i > 0 && i < len && ((unsigned char)text[i] & 0xC0) == 0x80) continue;   /* start at whole characters */
         for (int g = 0; g < CUI_REGEX_GROUPS; g++) M.cap[g][0] = M.cap[g][1] = -1;
         M.depth = 0;
         if (cui__rx_match(&M, R.root, i, NULL)) {

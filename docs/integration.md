@@ -140,6 +140,12 @@ cui_vterm_destroy(term);       /* before cui_app_destroy(app) */
 
 Call all session APIs on the UI thread. Keep any session rendered in a frame alive until `cui_end_frame()` completes, and destroy sessions before `cui_app_destroy(app)` so the PTY reader thread cannot wake a destroyed app.
 
+Hard reset and `cui_vterm_restart()` return to a cleared primary screen, even from a full-screen terminal program. Use `cui_vterm_restart_keep_screen()` to preserve the primary screen and scrollback.
+
+The PTY buffers synchronized output (DECSET 2026) across reads, including split start and end markers. If the end marker never arrives, the next poll after 50 ms releases the buffered output. The widget schedules that poll automatically. When using `cui_vterm_poll()` without a widget, keep polling even when the child is idle.
+
+The widget reports bell and title events once on its next call, including events from `cui_vterm_feed()` or an earlier `cui_vterm_poll()`. Reading the widget result leaves `cui_vterm_take_bell()` available separately.
+
 ## The core loop
 
 ```c
@@ -205,6 +211,8 @@ cui_set_platform(ui, &(cui_platform_iface){
 ```
 
 Useful queries for your app: `cui_wants_keyboard` (a text field has focus), `cui_wants_mouse` (the pointer is over the UI), `cui_get_cursor`.
+
+Without `set_clipboard`, Cut leaves text fields, text areas and the code editor unchanged, including when the editor would cut an entire line.
 
 ## Using the built-in backends with your loop
 

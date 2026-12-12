@@ -36,6 +36,8 @@ static void cui__vt_pty_notify(struct cui_app *app, void (*on_wakeup)(void *), v
 #include <windows.h>
 #include <wchar.h>
 
+double cui__vt_pty_now(void) { return (double)GetTickCount64() / 1000.0; }
+
 typedef VOID *CUI_HPCON;
 typedef HRESULT (WINAPI *PFN_CreatePseudoConsole)(COORD, HANDLE, HANDLE, DWORD, CUI_HPCON *);
 typedef HRESULT (WINAPI *PFN_ResizePseudoConsole)(CUI_HPCON, COORD);
@@ -511,6 +513,12 @@ static char **cui__vt_environ(void) {
 #else
     return environ;
 #endif
+}
+
+double cui__vt_pty_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
 static void cui__vt_sleep_ms(int ms) {

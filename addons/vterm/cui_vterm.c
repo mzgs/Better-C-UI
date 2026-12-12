@@ -192,8 +192,7 @@ struct cui_vterm_session {
     bool sync_output;
     char *sync_buf;
     size_t sync_len, sync_cap;
-    bool sync_waiting;
-    double sync_start_time;
+    double sync_deadline;
 
     /* Kitty keyboard protocol (per-screen stack) & xterm modifyOtherKeys */
     uint8_t kitty_stack[2][16];
@@ -1394,17 +1393,16 @@ bool cui_vterm_restart(cui_vterm_session *t, const cui_vterm_desc *desc) {
     t->title_len = 0;
     t->title_changed = true;
     t->bell_pending = false;
+    t->bell_frame = false;
     t->mouse_mode = VTERM_PROP_MOUSE_NONE;
     t->focus_report = false;
-    t->alt_screen = false;
     t->reverse_screen = false;
     t->has_cursor_color = false;
     t->osc_col_len = 0;
     t->osc_col_buf[0] = '\0';
     t->sync_output = false;
     t->sync_len = 0;
-    t->sync_waiting = false;
-    t->sync_start_time = 0.0;
+    t->sync_deadline = 0.0;
     t->kitty_depth[0] = 0;
     t->kitty_depth[1] = 0;
     t->modify_other_keys = 0;
@@ -1449,6 +1447,8 @@ bool cui_vterm_restart_keep_screen(cui_vterm_session *t, const cui_vterm_desc *d
     t->bell_flash_active = false;
     t->bell_flash_alpha = 0.0f;
     t->bell_pending = false;
+    t->bell_frame = false;
+    t->title_changed = false;
     t->mouse_mode = VTERM_PROP_MOUSE_NONE;
     t->focus_report = false;
     t->has_cursor_color = false;
@@ -1456,8 +1456,7 @@ bool cui_vterm_restart_keep_screen(cui_vterm_session *t, const cui_vterm_desc *d
     t->osc_col_buf[0] = '\0';
     t->sync_output = false;
     t->sync_len = 0;
-    t->sync_waiting = false;
-    t->sync_start_time = 0.0;
+    t->sync_deadline = 0.0;
     t->kitty_depth[0] = 0;
     t->kitty_depth[1] = 0;
     t->modify_other_keys = 0;
@@ -1466,43 +1465,46 @@ bool cui_vterm_restart_keep_screen(cui_vterm_session *t, const cui_vterm_desc *d
     return cui__vt_spawn_pty_from_saved(t);
 }
 
-static size_t cui__vt_find_last_seq(const char *buf, size_t len, const char *seq, size_t seq_len) {
-    if (!buf || !seq || seq_len == 0 || len < seq_len) return (size_t)-1;
-    for (size_t i = len - seq_len + 1; i > 0; i--) {
-        if (buf[i - 1] == seq[0] && memcmp(buf + i - 1, seq, seq_len) == 0) return i - 1;
+static const char cui__vt_sync_marker[] = "\x1b[?2026";
+
+/* Buffered bytes hold either a partial marker or an open block. Only the
+ * last seven bytes of a block can start a marker completed by this read. */
+static size_t cui__vt_sync_prefix(const char *buf, size_t len, size_t previous) {
+    const size_t prefix = sizeof cui__vt_sync_marker - 1;
+    size_t ready = previous > prefix ? 0 : len;
+    for (size_t i = previous > prefix ? previous - prefix : 0; i < len; i++) {
+        const char *esc = memchr(buf + i, '\x1b', len - i);
+        if (!esc) break;
+        i = (size_t)(esc - buf);
+        if (len - i <= prefix) {
+            if (ready == len && memcmp(esc, cui__vt_sync_marker, len - i) == 0) ready = i;
+        } else if (memcmp(esc, cui__vt_sync_marker, prefix) == 0) {
+            char mode = esc[prefix];
+            if (mode == 'h' && ready == len) ready = i;
+            if (mode == 'l') ready = len;
+        }
     }
-    return (size_t)-1;
+    return ready;
 }
 
 static bool cui__vt_flush_sync(cui_vterm_session *t) {
-    if (!t || !t->vt || t->sync_len == 0) {
-        if (t) { t->sync_waiting = false; t->sync_start_time = 0.0; }
-        return false;
-    }
-    vterm_input_write(t->vt, t->sync_buf, t->sync_len);
-    cui__vt_sync_cursor(t);
+    if (!t->sync_len) return false;
+    cui_vterm_feed(t, t->sync_buf, t->sync_len);
     t->sync_len = 0;
-    t->sync_waiting = false;
-    t->sync_start_time = 0.0;
+    t->sync_deadline = 0.0;
     return true;
 }
 
 static bool cui__vt_ingest_pty(cui_vterm_session *t, const char *buf, size_t len, bool force_flush) {
-    static const char sync_on[] = "\x1b[?2026h";
-    static const char sync_off[] = "\x1b[?2026l";
     const size_t sync_cap_max = 1024u * 1024u;
-
-    bool check_sync = (t->sync_len > 0) || (memchr(buf, 0x1b, len) != NULL);
-    if (!check_sync) {
-        vterm_input_write(t->vt, buf, len);
-        cui__vt_sync_cursor(t);
-        return true;
-    }
-
-    if (t->sync_len == 0 && cui__vt_find_last_seq(buf, len, sync_on, 8) == (size_t)-1) {
-        vterm_input_write(t->vt, buf, len);
-        cui__vt_sync_cursor(t);
-        return true;
+    size_t ready = 0;
+    size_t previous = t->sync_len;
+    if (!previous) {
+        ready = cui__vt_sync_prefix(buf, len, 0);
+        if (ready == len) {
+            cui_vterm_feed(t, buf, len);
+            return true;
+        }
     }
 
     if (t->sync_len + len > t->sync_cap) {
@@ -1511,33 +1513,26 @@ static bool cui__vt_ingest_pty(cui_vterm_session *t, const char *buf, size_t len
         char *nb = (char *)realloc(t->sync_buf, nc);
         if (!nb) {
             cui__vt_flush_sync(t);
-            vterm_input_write(t->vt, buf, len);
-            cui__vt_sync_cursor(t);
+            cui_vterm_feed(t, buf, len);
             return true;
         }
         t->sync_buf = nb;
         t->sync_cap = nc;
     }
-    memcpy(t->sync_buf + t->sync_len, buf, len);
+    memcpy(t->sync_buf + previous, buf, len);
     t->sync_len += len;
-
-    size_t last_on = cui__vt_find_last_seq(t->sync_buf, t->sync_len, sync_on, 8);
-    size_t last_off = cui__vt_find_last_seq(t->sync_buf, t->sync_len, sync_off, 8);
-    bool open_block = (last_on != (size_t)-1) && (last_off == (size_t)-1 || last_on > last_off);
-    if (open_block && !force_flush && t->sync_len < sync_cap_max) {
-        bool fed_prefix = false;
-        if (last_on > 0) {
-            vterm_input_write(t->vt, t->sync_buf, last_on);
-            cui__vt_sync_cursor(t);
-            memmove(t->sync_buf, t->sync_buf + last_on, t->sync_len - last_on);
-            t->sync_len -= last_on;
-            fed_prefix = true;
-        }
-        t->sync_waiting = true;
-        return fed_prefix;
+    if (force_flush || t->sync_len >= sync_cap_max) return cui__vt_flush_sync(t);
+    if (previous) ready = cui__vt_sync_prefix(t->sync_buf, t->sync_len, previous);
+    if (ready == t->sync_len) return cui__vt_flush_sync(t);
+    if (ready) {
+        cui_vterm_feed(t, t->sync_buf, ready);
+        t->sync_len -= ready;
+        memmove(t->sync_buf, t->sync_buf + ready, t->sync_len);
+        t->sync_deadline = 0.0;
     }
-
-    return cui__vt_flush_sync(t);
+    if (t->sync_len >= sizeof cui__vt_sync_marker && !t->sync_deadline)
+        t->sync_deadline = cui__vt_pty_now() + 0.05;
+    return ready != 0;
 }
 
 bool cui_vterm_poll(cui_vterm_session *t) {
@@ -1566,6 +1561,7 @@ bool cui_vterm_poll(cui_vterm_session *t) {
             }
         }
     }
+    if (t->sync_deadline && cui__vt_pty_now() >= t->sync_deadline) return cui__vt_flush_sync(t);
     return changed;
 }
 
@@ -1654,7 +1650,6 @@ void cui_vterm_reset(cui_vterm_session *t, bool hard) {
     if (!t || !t->screen) return;
     vterm_screen_reset(t->screen, hard ? 1 : 0);
     if (hard) {
-        t->alt_screen = false;
         t->reverse_screen = false;
         t->mouse_mode = VTERM_PROP_MOUSE_NONE;
         t->focus_report = false;
@@ -1663,8 +1658,7 @@ void cui_vterm_reset(cui_vterm_session *t, bool hard) {
         t->osc_col_buf[0] = '\0';
         t->sync_output = false;
         t->sync_len = 0;
-        t->sync_waiting = false;
-        t->sync_start_time = 0.0;
+        t->sync_deadline = 0.0;
         t->kitty_depth[0] = 0;
         t->kitty_depth[1] = 0;
         t->modify_other_keys = 0;
@@ -3508,20 +3502,8 @@ cui_vterm_result cui_vterm_ex(cui_ctx *ui, const char *id, cui_vterm_session *t,
         t->theme_fg = resolved_theme.fg;
         t->theme_bg = resolved_theme.bg;
         t->theme_cursor = resolved_theme.cursor;
-        t->bell_frame = false;
-        t->title_changed = false;
         cui_vterm_poll(t);
-        if (t->sync_waiting) {
-            double now = cui_time(ui);
-            if (t->sync_start_time == 0.0) t->sync_start_time = now;
-            if (now - t->sync_start_time >= 0.05) {
-                cui__vt_flush_sync(t);
-            } else {
-                cui_request_wakeup(ui, 0.05f);
-            }
-        } else {
-            t->sync_start_time = 0.0;
-        }
+        if (t->sync_deadline) cui_request_wakeup(ui, (float)(t->sync_deadline - cui__vt_pty_now()));
         if (t->pending_clipboard) {
             if (opts->allow_osc52) cui_clipboard_set(ui, t->pending_clipboard);
             free(t->pending_clipboard);
@@ -3680,6 +3662,8 @@ cui_vterm_result cui_vterm_ex(cui_ctx *ui, const char *id, cui_vterm_session *t,
     res.bell = t->bell_frame;
     res.title_changed = t->title_changed;
     res.cwd_changed = t->cwd_changed;
+    t->bell_frame = false;
+    t->title_changed = false;
     t->cwd_changed = false;
     res.has_selection = t->has_sel;
     res.cols = t->cols;

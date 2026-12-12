@@ -811,6 +811,9 @@ static void test_regex(void) {
     CHECK(rx("\\x41+", 0, "zAAA", 0, &a, &b) == 1 && a == 1);
     CHECK(rx(".", 0, "\xc3\xa9t", 0, &a, &b) == 1 && b == 2);                  /* a whole character */
     CHECK(rx("t", 0, "\xc3\xa9t\xc3\xa9", 1, &a, &b) == 1 && a == 2);           /* `from` inside a character moves on */
+    CHECK(rx(".", 0, "\xc3\xa9t", 1, &a, &b) == 1 && a == 2 && b == 3);
+    CHECK(rx(".", 0, "\xe2\x82\xac", 1, &a, &b) == 0);
+    CHECK(rx("", 0, "\xe2\x82\xac", 2, &a, &b) == 1 && a == 3 && b == 3);
     CHECK(rx("", 0, "abc", 0, &a, &b) == 1 && a == 0 && b == 0);
     CHECK(rx("x*", 0, "abc", 2, &a, &b) == 1 && a == 2 && b == 2);
     CHECK(rx("abc", 0, "ab", 0, &a, &b) == 0);

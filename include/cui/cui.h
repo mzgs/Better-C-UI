@@ -284,7 +284,7 @@ CUI_API bool cui_file_drag_active(cui_ctx *ui);   /* files are being dragged ove
 /* Platform services. The built-in backends set these. */
 typedef struct cui_platform_iface {
     void *user;
-    void (*set_clipboard)(void *user, const char *utf8);
+    void (*set_clipboard)(void *user, const char *utf8);   /* NULL disables copy and cut in text editors */
     const char *(*get_clipboard)(void *user);   /* returned string stays valid until next call */
     void (*set_cursor)(void *user, cui_cursor cursor);
     void (*set_text_input_rect)(void *user, cui_rect caret);  /* IME candidate window position */
@@ -681,7 +681,8 @@ typedef struct cui_input_opts {
     float font_size;          /* <=0 = size default; respects font_scale and edit geometry. Labels/hints keep their size. */
 } cui_input_opts;
 
-/* Single line text field. Returns CUI_CHANGED / CUI_SUBMITTED (Enter) flags. */
+/* Text fields keep the selection and undo history if no complete UTF-8 character fits.
+ * Single line text field. Returns CUI_CHANGED / CUI_SUBMITTED (Enter) flags. */
 CUI_API int cui_input_ex(cui_ctx *ui, const char *id, char *buf, size_t cap, const cui_input_opts *opts);
 /* Multi-line text area with word wrap. */
 CUI_API int cui_textarea_ex(cui_ctx *ui, const char *id, char *buf, size_t cap, const cui_input_opts *opts);
@@ -4022,8 +4023,9 @@ CUI_API void cui_trace_sort(cui_trace_span *spans, int count);
  * with ranges, \d \w \s \D \W \S, \b \B, ^ $, groups ( ), (?: ) and
  * (?<name> ), | and the quantifiers * + ? {n} {n,} {n,m}, each with a lazy ?.
  * Lookaround and backreferences are not supported. cui_regex_search finds the
- * first match at or after `from` and returns 1, 0 for none, -1 for an invalid
- * pattern and -2 when matching would take too long (*error says why). */
+ * first match at or after byte offset `from`, advancing to the next boundary
+ * if it falls inside a UTF-8 character. Returns 1 for a match, 0 for none,
+ * -1 for an invalid pattern and -2 for excessive backtracking (*error says why). */
 #define CUI_REGEX_GROUPS 10
 enum { CUI_REGEX_ICASE = 1, CUI_REGEX_MULTILINE = 2, CUI_REGEX_DOTALL = 4 };
 typedef struct cui_regex_match {

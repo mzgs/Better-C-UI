@@ -6,6 +6,12 @@ What changed in Better-C-UI, newest first. Component previews and desktop exampl
 
 ### Fixed
 
+- Text fields preserve the selection and undo history when no complete UTF-8 character fits and no longer report a change for rejected input.
+- Cut leaves text fields, text areas and the code editor unchanged when the platform has no clipboard setter.
+- Regex searches advance to the next UTF-8 boundary when the starting byte offset falls inside a character.
+- Terminal hard resets and restarts clear the primary screen even when the alternate screen is active.
+- Terminal synchronized output handles split PTY control sequences and times out after 50 ms even when polling without a widget.
+- Terminal widgets report bell and title events received before the widget call, including manually fed output.
 - Fixed `cui::vterm` premature line wrapping on ECMA-48 `REP` (`CSI Ps b`) sequences ending at the second-to-last column (fixing double-spaced/scrolled layouts in TUIs such as OpenCode), bundled the patched `libvterm` directly inside `addons/vterm/libvterm/` so `CUI_VTERM=ON` requires no external libvterm dependency, fixed libvterm CSI argument buffer overflow, CSI/OSC integer overflow, OSC/DCS `string_len` underflow, SGR 38/48/4: out-of-bounds reads, and ISO-8613-6 colon RGB colors (`38:2::R:G:B` / `48:2::R:G:B`), updated Unicode width/combining tables to Unicode 17.0.0, and added SGR 2 dim, SGR 58/59 underline color, OSC 10/11/12/112 color queries and cursor color override, DECSET 2026 synchronized output + DECRQM, and Kitty keyboard / xterm `modifyOtherKeys` support.
 - Fixed focused single-line text fields clipping the caret at column 0 (including empty inputs with a placeholder) and reset the caret blink phase on programmatic focus gain so the cursor is visible immediately and blinks steadily.
 - Fixed `cui_markdown` drag selection requiring the pointer to start directly on text glyphs: the selectable markdown root now captures drags across empty areas (line tails, block gaps, list gutters, code block padding and non-selectable table row padding) while keeping links, task checkboxes, code Copy buttons and scrollbars interactive and preserving the text cursor while dragging.

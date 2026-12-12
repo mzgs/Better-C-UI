@@ -270,6 +270,24 @@ static void test_vterm_vt_scrollback_search_selection(void) {
     cui_vterm_paste(t, "a\r\nb\nc");
     CHECK(strstr(sink.out, "\x1b[200~a\rb\rc\x1b[201~") != NULL, "bracketed paste normalizes newlines");
 
+    for (int restart = 0; restart < 2; restart++) {
+        cui_vterm_feed(t, "\x1b[HOLD DATA", 11);
+        cui_vterm_feed(t, enter_alt, strlen(enter_alt));
+        if (restart) CHECK(cui_vterm_restart(t, NULL), "restart from alternate screen");
+        else {
+            cui_vterm_reset(t, false);
+            CHECK(cui_vterm_is_alt_screen(t), "soft reset keeps the alternate screen active");
+            cui_vterm_reset(t, true);
+        }
+        CHECK(!cui_vterm_is_alt_screen(t), "hard reset returns to primary screen");
+        cui_vterm_feed(t, "NEW", 3);
+        cui_vterm_feed(t, enter_alt, strlen(enter_alt));
+        cui_vterm_feed(t, leave_alt, strlen(leave_alt));
+        char *row = cui_vterm_get_line_text(t, 0);
+        CHECK(row && strcmp(row, "NEW") == 0, "alternate screen round trip preserves post-reset output");
+        free(row);
+    }
+
     cui_vterm_destroy(t);
 }
 
@@ -913,6 +931,8 @@ static void test_vterm_extras_osc7_screen_history_cursor(void) {
     cui_begin_frame(ui, 1.0f / 60.0f);
     cui_set_focus(ui, cui_make_id(ui, "vt-extras"));
     cui_vterm_feed(t, "\x1b]7;file://localhost/tmp\x07", 25);
+    const char *events = "\x1b]2;Demo\x07\x07";
+    cui_vterm_feed(t, events, strlen(events));
     cui_vterm_result r = cui_vterm(ui, "vt-extras", t,
                                    .width = CUI_PX(360), .height = CUI_PX(120),
                                    .cursor_style = CUI_VTERM_CURSOR_BAR,
@@ -920,11 +940,15 @@ static void test_vterm_extras_osc7_screen_history_cursor(void) {
     cui_end_frame(ui);
     cui_sw_render(sw, cui_get_draw_data(ui), fb, 800, 500, 800 * 4, CUI_SW_RGBA);
     CHECK(r.cwd_changed && strcmp(cui_vterm_cwd(t), "/tmp") == 0, "result.cwd_changed set on OSC 7");
+    CHECK(r.title_changed && strcmp(cui_vterm_title(t), "Demo") == 0, "fed title reaches widget");
+    CHECK(r.bell, "fed bell reaches widget");
 
     cui_begin_frame(ui, 1.0f / 60.0f);
     r = cui_vterm(ui, "vt-extras", t, .width = CUI_PX(360), .height = CUI_PX(120));
     cui_end_frame(ui);
     CHECK(!r.cwd_changed, "result.cwd_changed clears on next frame");
+    CHECK(!r.title_changed && !r.bell, "fed events reported once");
+    CHECK(cui_vterm_take_bell(t), "widget leaves pending bell for take_bell");
 
     free(fb);
     cui_vterm_destroy(t);
@@ -933,6 +957,37 @@ static void test_vterm_extras_osc7_screen_history_cursor(void) {
 }
 
 #ifndef _WIN32
+static void test_vterm_split_sync(void) {
+    test_sink sink = { 0 };
+    /* Each read waits for the test to drain the preceding fragment. */
+    const char *const argv[] = { "sh", "-c",
+        "stty -echo; printf 'A\\033[?20'; read x; printf '26hB\\033[?2026'; read x; "
+        "printf 'lC\\033[?2026hD'; read x", NULL };
+    cui_vterm_desc d = { .argv = argv, .user = &sink, .on_output = sink_output };
+    cui_vterm_session *t = cui_vterm_create(&d);
+    CHECK(t != NULL, "spawn PTY for synchronized output");
+    if (!t) return;
+    const size_t lengths[] = { 6, 17, 28 };
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 200 && sink.raw_out_len < lengths[i]; j++) {
+            usleep(10000);
+            cui_vterm_poll(t);
+        }
+        CHECK(sink.raw_out_len == lengths[i], "PTY fragment received");
+        char *row = cui_vterm_get_line_text(t, 0);
+        CHECK(row && strcmp(row, i == 2 ? "ABC" : "A") == 0, "only complete synchronized output is visible");
+        free(row);
+        if (i < 2) cui_vterm_write(t, "\n", 1);
+    }
+    usleep(80000);
+    CHECK(cui_vterm_poll(t), "poll alone flushes an unterminated synchronized update");
+    char *row = cui_vterm_get_line_text(t, 0);
+    CHECK(row && strcmp(row, "ABCD") == 0, "timeout reveals buffered output before child exits");
+    free(row);
+    cui_vterm_write(t, "\n", 1);
+    cui_vterm_destroy(t);
+}
+
 static void test_vterm_posix_pty(void) {
     test_sink sink;
     memset(&sink, 0, sizeof sink);
@@ -1288,6 +1343,7 @@ int main(void) {
     test_vterm_parser_safety_sgr_unicode();
     test_vterm_modern_tui_protocols();
 #ifndef _WIN32
+    test_vterm_split_sync();
     test_vterm_posix_pty();
 #endif
     printf("vterm tests: %d passed, %d failed\n", g_pass, g_fail);

@@ -257,6 +257,8 @@ cui_search(ui, "q", query, sizeof query, .placeholder = "Search projects");
 
 You own the buffer; CUI never writes past `cap`. Returns flags: `CUI_CHANGED`, `CUI_SUBMITTED`, `CUI_FOCUSED`, `CUI_BLURRED`.
 
+Text fields and text areas accept as many complete UTF-8 characters as fit. If none fit, typing or pasting leaves the text, selection and undo history unchanged and does not set `CUI_CHANGED`.
+
 For a styled input, keep the buffer between frames and pass only the overrides you need:
 
 ```c

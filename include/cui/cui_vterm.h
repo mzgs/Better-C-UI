@@ -134,8 +134,8 @@ typedef struct cui_vterm_result {
     bool running;
     bool exited;
     int exit_code;
-    bool bell;                     /* bell occurred this frame */
-    bool title_changed;            /* OSC title changed this frame */
+    bool bell;                     /* bell since the previous widget call, including direct feed */
+    bool title_changed;            /* title changed since the previous widget call */
     bool cwd_changed;              /* OSC 7 working directory changed this frame */
     bool resized;                  /* grid cols/rows changed this frame */
     bool has_selection;
@@ -156,15 +156,16 @@ typedef struct cui_vterm_result {
  * must be destroyed before cui_app_destroy(desc->app). */
 CUI_VTERM_API cui_vterm_session *cui_vterm_create(const cui_vterm_desc *desc);
 CUI_VTERM_API void cui_vterm_destroy(cui_vterm_session *term);
-/* Restart the PTY process (reusing initial desc when desc is NULL). */
+/* Restart the PTY process on a cleared primary screen (reuse initial desc when desc is NULL). */
 CUI_VTERM_API bool cui_vterm_restart(cui_vterm_session *term, const cui_vterm_desc *desc);
 /* Restart the PTY process while preserving primary screen & scrollback (exits alt-screen if active). */
 CUI_VTERM_API bool cui_vterm_restart_keep_screen(cui_vterm_session *term, const cui_vterm_desc *desc);
 /* Terminate child process and close PTY while keeping screen/scrollback intact. */
 CUI_VTERM_API void cui_vterm_close_pty(cui_vterm_session *term);
 
-/* Drain queued PTY bytes into libvterm on the UI thread. Called automatically
- * by cui_vterm_ex(); returns true when new output or exit state was processed. */
+/* Drain queued PTY bytes on the UI thread. Poll again after 50 ms to flush an
+ * unfinished synchronized update. The widget polls and schedules this wakeup
+ * automatically. Returns true when new output or exit state was processed. */
 CUI_VTERM_API bool cui_vterm_poll(cui_vterm_session *term);
 /* Feed raw VT/ANSI output bytes directly into libvterm (useful for no_pty streams or banners). */
 CUI_VTERM_API void cui_vterm_feed(cui_vterm_session *term, const char *data, size_t len);
@@ -176,7 +177,7 @@ CUI_VTERM_API void cui_vterm_paste(cui_vterm_session *term, const char *utf8);
 CUI_VTERM_API void cui_vterm_resize(cui_vterm_session *term, int cols, int rows);
 /* Clear the active screen and optionally clear scrollback history. */
 CUI_VTERM_API void cui_vterm_clear(cui_vterm_session *term, bool clear_scrollback);
-/* Reset VT state (hard = full RIS reset). */
+/* Reset VT state (hard = full RIS reset, returning to a cleared primary screen). */
 CUI_VTERM_API void cui_vterm_reset(cui_vterm_session *term, bool hard);
 
 /* ---- Scrollback, selection & search ---- */

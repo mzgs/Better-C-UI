@@ -23,6 +23,7 @@ typedef struct cui__vt_pty_desc {
 } cui__vt_pty_desc;
 
 cui__vt_pty *cui__vt_pty_spawn(const cui__vt_pty_desc *desc);
+double cui__vt_pty_now(void);   /* monotonic seconds, also available without a UI frame */
 void cui__vt_pty_destroy(cui__vt_pty *pty);
 bool cui__vt_pty_write(cui__vt_pty *pty, const char *data, size_t len);
 void cui__vt_pty_resize(cui__vt_pty *pty, int cols, int rows);

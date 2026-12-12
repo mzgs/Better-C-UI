@@ -521,13 +521,16 @@ static void cui__edit_move(cui__edit_frame *c, int to) {
 }
 
 /* replace the selection with `text` (n bytes) and put the caret after it */
-static void cui__edit_replace_selection(cui__edit_frame *c, const char *text, int n, bool newlines) {
+static void cui__edit_replace_selection(cui__edit_frame *c, const char *text, int n, bool typing) {
     cui_edit_state *e = c->e;
     int s0 = CUI_MIN(e->cursor, e->anchor), s1 = CUI_MAX(e->cursor, e->anchor);
+    /* Keep the selection and undo history if even the first character won't fit. */
+    while (n > 0 && *text == '\r') { text++; n--; }
+    if (n <= 0 || (size_t)(c->len - (s1 - s0)) + cui__utf8_next(text, n, 0) >= c->cap) return;
+    cui__edit_undo_push(c->ui, e, c->buf, typing && s0 == s1 ? 1 : 3);
     cui__edit_delete(c->buf, &c->len, s0, s1);
-    e->cursor = e->anchor = s0;
-    int m = cui__insert(c->buf, &c->len, c->cap, e->cursor, text, n, newlines);
-    e->cursor += m; e->anchor = e->cursor;
+    int m = cui__insert(c->buf, &c->len, c->cap, s0, text, n, c->multiline);
+    e->cursor = e->anchor = s0 + m;
     c->edited = true;
 }
 
@@ -636,11 +639,9 @@ static void cui__edit_clipboard(cui__edit_frame *c) {
     cui_ctx *ui = c->ui;
     cui_edit_state *e = c->e;
     int s0 = CUI_MIN(e->cursor, e->anchor), s1 = CUI_MAX(e->cursor, e->anchor);
-    if (c->prim && (cui_key_pressed(ui, CUI_KEY_C) || cui_key_pressed(ui, CUI_KEY_X)) && s1 > s0 && !c->password) {
-        if (ui->platform.set_clipboard) {
-            char *tmpc = cui__frame_strdup(ui, c->buf + s0, s1 - s0);
-            ui->platform.set_clipboard(ui->platform.user, tmpc);
-        }
+    if (c->prim && ui->platform.set_clipboard && s1 > s0 && !c->password &&
+        (cui_key_pressed(ui, CUI_KEY_C) || cui_key_pressed(ui, CUI_KEY_X))) {
+        ui->platform.set_clipboard(ui->platform.user, cui__frame_strdup(ui, c->buf + s0, s1 - s0));
         if (cui_key_pressed(ui, CUI_KEY_X) && !c->read_only) {
             cui__undo_push(ui, e, c->buf);
             cui__edit_delete(c->buf, &c->len, s0, s1);
@@ -650,11 +651,7 @@ static void cui__edit_clipboard(cui__edit_frame *c) {
     }
     if (!c->read_only && c->prim && cui_key_pressed(ui, CUI_KEY_V) && ui->platform.get_clipboard) {
         const char *clip = ui->platform.get_clipboard(ui->platform.user);
-        if (clip && *clip) {
-            cui__undo_push(ui, e, c->buf);
-            cui__edit_replace_selection(c, clip, (int)strlen(clip), c->multiline);
-            e->last_edit = 0;
-        }
+        if (clip && *clip) cui__edit_replace_selection(c, clip, (int)strlen(clip), false);
     }
 }
 
@@ -693,16 +690,11 @@ static void cui__edit_typing(cui__edit_frame *c, cui__edit_result *res) {
         }
         c->edited = true;
     }
-    if (c->multiline && cui_key_pressed(ui, CUI_KEY_ENTER) && !c->prim) {
-        cui__undo_push(ui, e, buf);
-        cui__edit_replace_selection(c, "\n", 1, true);
-    }
+    if (c->multiline && cui_key_pressed(ui, CUI_KEY_ENTER) && !c->prim)
+        cui__edit_replace_selection(c, "\n", 1, false);
     /* Tab is left to focus navigation, in text areas too */
-    if (ui->text_in_len > 0 && !(c->prim && !(ui->mods & CUI_MOD_ALT))) {
-        s0 = CUI_MIN(e->cursor, e->anchor); s1 = CUI_MAX(e->cursor, e->anchor);
-        cui__edit_undo_push(ui, e, buf, s1 > s0 ? 3 : 1);
-        cui__edit_replace_selection(c, ui->text_in, ui->text_in_len, c->multiline);
-    }
+    if (ui->text_in_len > 0 && !(c->prim && !(ui->mods & CUI_MOD_ALT)))
+        cui__edit_replace_selection(c, ui->text_in, ui->text_in_len, true);
 }
 
 /* scroll so the caret stays in view, and tell the input method where it is */
