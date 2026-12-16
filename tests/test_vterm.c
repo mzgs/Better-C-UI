@@ -9,7 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
 #  include <unistd.h>
 #endif
 
@@ -1037,6 +1042,44 @@ static void test_vterm_posix_pty(void) {
 
     cui_vterm_destroy(t);
 }
+#else
+static void test_vterm_win32_pty(void) {
+    test_sink sink;
+    memset(&sink, 0, sizeof sink);
+    const char *const argv[] = { "cmd.exe", "/c", "echo VTERM_PTY_OK_%CUI_VT_ENV%&exit 42", NULL };
+    const char *const env[] = { "CUI_VT_ENV=PASS", NULL };
+    cui_vterm_desc d;
+    memset(&d, 0, sizeof d);
+    d.argv = argv;
+    d.env = env;
+    d.cols = 80;
+    d.rows = 12;
+    d.user = &sink;
+    d.on_output = sink_output;
+    d.on_exit = sink_exit;
+
+    cui_vterm_session *t = cui_vterm_create(&d);
+    CHECK(t != NULL, "Win32 ConPTY spawn succeeded");
+    if (!t) return;
+
+    for (int i = 0; i < 400; i++) {
+        cui_vterm_poll(t);
+        if (cui_vterm_has_exited(t)) break;
+        Sleep(10);
+    }
+
+    CHECK(cui_vterm_has_exited(t), "Win32 ConPTY child exited");
+    CHECK(cui_vterm_exit_code(t) == 42, "Win32 ConPTY exit code 42 captured");
+    CHECK(sink.exits == 1 && sink.last_exit == 42, "Win32 ConPTY on_exit callback received 42");
+    bool found = false;
+    for (int r = 0; r < cui_vterm_rows(t); r++) {
+        char *line = cui_vterm_get_line_text(t, r);
+        if (line && strstr(line, "VTERM_PTY_OK_PASS") != NULL) found = true;
+        free(line);
+    }
+    CHECK(found, "Win32 ConPTY output VTERM_PTY_OK_PASS rendered into VT grid");
+    cui_vterm_destroy(t);
+}
 #endif
 
 static void test_vterm_shift_click_selection(void) {
@@ -1345,6 +1388,8 @@ int main(void) {
 #ifndef _WIN32
     test_vterm_split_sync();
     test_vterm_posix_pty();
+#else
+    test_vterm_win32_pty();
 #endif
     printf("vterm tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

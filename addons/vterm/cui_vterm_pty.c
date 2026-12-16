@@ -41,6 +41,7 @@ double cui__vt_pty_now(void) { return (double)GetTickCount64() / 1000.0; }
 typedef VOID *CUI_HPCON;
 typedef HRESULT (WINAPI *PFN_CreatePseudoConsole)(COORD, HANDLE, HANDLE, DWORD, CUI_HPCON *);
 typedef HRESULT (WINAPI *PFN_ResizePseudoConsole)(CUI_HPCON, COORD);
+typedef HRESULT (WINAPI *PFN_ReleasePseudoConsole)(CUI_HPCON);
 typedef void    (WINAPI *PFN_ClosePseudoConsole)(CUI_HPCON);
 typedef BOOL    (WINAPI *PFN_CancelSynchronousIo)(HANDLE);
 
@@ -53,8 +54,11 @@ struct cui__vt_pty {
     HANDLE pipe_in_w;
     HANDLE pipe_out_r;
     HANDLE proc;
+    HANDLE stop_event;
     HANDLE thread;
+    HANDLE wait_thread;
     PFN_ResizePseudoConsole fn_resize;
+    PFN_ReleasePseudoConsole fn_release;
     PFN_ClosePseudoConsole fn_close;
     PFN_CancelSynchronousIo fn_cancel_io;
     CRITICAL_SECTION lock;
@@ -286,10 +290,41 @@ static DWORD WINAPI cui__vt_win_reader(LPVOID arg) {
         DWORD code = 0;
         GetExitCodeProcess(p->proc, &code);
         EnterCriticalSection(&p->lock);
-        p->exited = true;
-        p->exit_code = (int)code;
+        if (!p->exited) {
+            p->exited = true;
+            p->exit_code = (int)code;
+        }
         LeaveCriticalSection(&p->lock);
         cui__vt_pty_notify(p->app, p->on_wakeup, p->user);
+    }
+    return 0;
+}
+
+static DWORD WINAPI cui__vt_win_waiter(LPVOID arg) {
+    cui__vt_pty *p = (cui__vt_pty *)arg;
+    HANDLE waits[2] = { p->proc, p->stop_event };
+    DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+    if (wr == WAIT_OBJECT_0 && !InterlockedCompareExchange(&p->stopping, 0, 0)) {
+        DWORD code = 0;
+        GetExitCodeProcess(p->proc, &code);
+        /* Let conhost flush remaining output and close pipe_out_r when supported. */
+        if (p->fn_release && p->hpc && SUCCEEDED(p->fn_release(p->hpc))) {
+            HANDLE rwaits[2] = { p->thread, p->stop_event };
+            if (WaitForMultipleObjects(2, rwaits, FALSE, 500) == WAIT_OBJECT_0) {
+                return 0;
+            }
+        } else {
+            WaitForSingleObject(p->stop_event, 50);
+        }
+        if (!InterlockedCompareExchange(&p->stopping, 0, 0)) {
+            EnterCriticalSection(&p->lock);
+            if (!p->exited) {
+                p->exited = true;
+                p->exit_code = (int)code;
+            }
+            LeaveCriticalSection(&p->lock);
+            cui__vt_pty_notify(p->app, p->on_wakeup, p->user);
+        }
     }
     return 0;
 }
@@ -299,6 +334,7 @@ cui__vt_pty *cui__vt_pty_spawn(const cui__vt_pty_desc *desc) {
     if (!k32) return NULL;
     PFN_CreatePseudoConsole fn_create = (PFN_CreatePseudoConsole)(void *)GetProcAddress(k32, "CreatePseudoConsole");
     PFN_ResizePseudoConsole fn_resize = (PFN_ResizePseudoConsole)(void *)GetProcAddress(k32, "ResizePseudoConsole");
+    PFN_ReleasePseudoConsole fn_release = (PFN_ReleasePseudoConsole)(void *)GetProcAddress(k32, "ReleasePseudoConsole");
     PFN_ClosePseudoConsole fn_close = (PFN_ClosePseudoConsole)(void *)GetProcAddress(k32, "ClosePseudoConsole");
     PFN_CancelSynchronousIo fn_cancel_io = (PFN_CancelSynchronousIo)(void *)GetProcAddress(k32, "CancelSynchronousIo");
     if (!fn_create || !fn_resize || !fn_close) return NULL;
@@ -338,6 +374,9 @@ cui__vt_pty *cui__vt_pty_spawn(const cui__vt_pty_desc *desc) {
     STARTUPINFOEXW si;
     memset(&si, 0, sizeof si);
     si.StartupInfo.cb = sizeof(si);
+    /* Clear standard handles so redirected parent pipes (e.g. CI/ctest or
+     * background services) do not bypass PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE. */
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.lpAttributeList = attr;
 
     wchar_t *cmd = cui__vt_win_build_cmdline(desc);
@@ -375,14 +414,17 @@ cui__vt_pty *cui__vt_pty_spawn(const cui__vt_pty_desc *desc) {
     p->pipe_out_r = out_r;
     p->proc = pi.hProcess;
     p->fn_resize = fn_resize;
+    p->fn_release = fn_release;
     p->fn_close = fn_close;
     p->fn_cancel_io = fn_cancel_io;
     p->app = desc->app;
     p->on_wakeup = desc->on_wakeup;
     p->user = desc->user;
     InitializeCriticalSection(&p->lock);
-    p->thread = CreateThread(NULL, 0, cui__vt_win_reader, p, 0, NULL);
+    p->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    p->thread = p->stop_event ? CreateThread(NULL, 0, cui__vt_win_reader, p, 0, NULL) : NULL;
     if (!p->thread) {
+        if (p->stop_event) CloseHandle(p->stop_event);
         DeleteCriticalSection(&p->lock);
         TerminateProcess(p->proc, 1);
         CloseHandle(p->proc);
@@ -392,12 +434,23 @@ cui__vt_pty *cui__vt_pty_spawn(const cui__vt_pty_desc *desc) {
         free(p);
         return NULL;
     }
+    p->wait_thread = CreateThread(NULL, 0, cui__vt_win_waiter, p, 0, NULL);
+    if (!p->wait_thread) {
+        cui__vt_pty_destroy(p);
+        return NULL;
+    }
     return p;
 }
 
 void cui__vt_pty_destroy(cui__vt_pty *p) {
     if (!p) return;
     InterlockedExchange(&p->stopping, 1);
+    if (p->stop_event) SetEvent(p->stop_event);
+    if (p->wait_thread) {
+        WaitForSingleObject(p->wait_thread, 2000);
+        CloseHandle(p->wait_thread);
+        p->wait_thread = NULL;
+    }
     if (p->hpc && p->fn_close) { p->fn_close(p->hpc); p->hpc = NULL; }
     if (p->pipe_in_w) { CloseHandle(p->pipe_in_w); p->pipe_in_w = NULL; }
     if (p->proc) {
@@ -414,6 +467,7 @@ void cui__vt_pty_destroy(cui__vt_pty *p) {
     }
     if (p->pipe_out_r) { CloseHandle(p->pipe_out_r); p->pipe_out_r = NULL; }
     if (p->proc) { CloseHandle(p->proc); p->proc = NULL; }
+    if (p->stop_event) { CloseHandle(p->stop_event); p->stop_event = NULL; }
     if (thread_joined) {
         DeleteCriticalSection(&p->lock);
         free(p->rx_buf);
