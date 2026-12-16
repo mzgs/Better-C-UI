@@ -683,6 +683,8 @@ typedef struct {
     int folds, hidden;               /* fold rows and the lines they hide */
 } cui__diff_cache;
 
+typedef struct { int row, byte; } cui__dsel_pos;
+
 typedef struct {
     cui__diff_cache *c;
     int current, reported;           /* the selected change, and the value last written to *current */
@@ -690,7 +692,48 @@ typedef struct {
     int hover_row;
     float hover;
     double max_w;
+    bool sel_active, dragged;
+    int sel_side;                    /* split: 0 old, 1 new; inline: -1 */
+    cui__dsel_pos sel_a, sel_b;      /* anchor and active end of the text selection */
+    int drag;                        /* 0 none, 1 char, 2 word, 3 line */
+    cui__dsel_pos drag_a, drag_b;    /* initial word/line anchor for multi-click drag */
+    float press_x, press_y;
 } cui__diff_state;
+
+static void cui__dsel_clear(cui__diff_state *s) {
+    s->sel_active = false;
+    s->dragged = false;
+    s->drag = 0;
+}
+
+static int cui__dsel_cmp(cui__dsel_pos a, cui__dsel_pos b) {
+    return a.row != b.row ? (a.row < b.row ? -1 : 1) : (a.byte < b.byte ? -1 : a.byte > b.byte ? 1 : 0);
+}
+
+static bool cui__dsel_range(const cui__diff_state *s, cui__dsel_pos *lo, cui__dsel_pos *hi) {
+    if (!s->sel_active) return false;
+    int c = cui__dsel_cmp(s->sel_a, s->sel_b);
+    if (c == 0) return false;
+    if (c < 0) { *lo = s->sel_a; *hi = s->sel_b; }
+    else { *lo = s->sel_b; *hi = s->sel_a; }
+    return true;
+}
+
+/* The source side (0 old, 1 new) and line index shown by row r for selection side sel_side.
+ * False on fold rows and on split-mode filler rows where that side has no line. */
+static bool cui__diff_row_line(const cui__drow *r, bool split, int sel_side, int *out_side, int *out_line) {
+    if (r->kind == CUI_DIFF_ROW_FOLD) return false;
+    if (split) {
+        int ln = sel_side == 0 ? r->a : r->b;
+        if (ln < 0) return false;
+        *out_side = sel_side;
+        *out_line = ln;
+        return true;
+    }
+    if (r->a >= 0) { *out_side = 0; *out_line = r->a; return true; }
+    if (r->b >= 0) { *out_side = 1; *out_line = r->b; return true; }
+    return false;
+}
 
 static void cui__diff_dtor(cui_ctx *ui, void *data) {
     cui__diff_state *s = data;
@@ -769,7 +812,7 @@ static void cui__dr_build(cui_ctx *ui, cui__diff_cache *c, bool split, int conte
 typedef struct {
     float size, row_h, cw, gutter;    /* gutter: a line number column */
     bool split, syntax;
-    cui_color fg, muted, sign_c[2], num_c[2], tint[2], gut[2], word[2], filler, fold, hover, marker, line, bg;
+    cui_color fg, muted, sign_c[2], num_c[2], tint[2], gut[2], word[2], filler, fold, hover, marker, line, bg, sel;
     cui_color colors[CUI__TK_COUNT];
 } cui__diff_common;
 
@@ -780,6 +823,8 @@ typedef struct {
     const char *tag;                  /* "No newline at end of file", "CRLF" */
     int num;                          /* 1 based, 0 none */
     int tone;                         /* 0 none, 1 removed, 2 added, 3 filler */
+    int sel0, sel1;                   /* selected display byte range [sel0, sel1) */
+    bool sel_eol;                     /* selection continues past the end of this line */
 } cui__diff_side;
 
 typedef struct {
@@ -801,18 +846,22 @@ static cui_rect cui__diff_view_rect(cui_ctx *ui, cui_node *n, float *hx) {
 
 /* x of the parts of a side, relative to the view */
 typedef struct { float left, right, num, sign, text; } cui__diff_cols;
-static void cui__diff_side_cols(const cui__diff_common *c, float w, int side, cui__diff_cols *o) {
-    if (c->split) {
+static void cui__diff_cols_for(bool split, float gutter, float cw, float w, int side, cui__diff_cols *o) {
+    if (split) {
         float half = floorf(w * 0.5f);
         o->left = side ? half + 1 : 0;
         o->right = side ? w : half;
-        o->num = o->left + 10 + c->gutter;
+        o->num = o->left + 10 + gutter;
     } else {
         o->left = 0; o->right = w;
-        o->num = 10 + c->gutter + (side ? 10 + c->gutter : 0);
+        o->num = 10 + gutter + (side ? 10 + gutter : 0);
     }
-    o->sign = (c->split ? o->num : 10 + c->gutter + 10 + c->gutter) + 8;
-    o->text = o->sign + c->cw + 8;
+    o->sign = (split ? o->num : 10 + gutter + 10 + gutter) + 8;
+    o->text = o->sign + cw + 8;
+}
+
+static void cui__diff_side_cols(const cui__diff_common *c, float w, int side, cui__diff_cols *o) {
+    cui__diff_cols_for(c->split, c->gutter, c->cw, w, side, o);
 }
 
 static void cui__diff_paint_text(cui_ctx *ui, const cui__diff_common *c, const cui__diff_side *sd, float x, float ty, float y) {
@@ -821,6 +870,12 @@ static void cui__diff_paint_text(cui_ctx *ui, const cui__diff_common *c, const c
         float x0 = cui__text_width(ui, CUI_FONT_MONO, size, sd->text, sd->marks[m].start, true);
         float x1 = cui__text_width(ui, CUI_FONT_MONO, size, sd->text, sd->marks[m].start + sd->marks[m].len, true);
         cui_draw_rect(ui, (cui_rect){ x + x0 - 1, y + 2, x1 - x0 + 2, c->row_h - 4 }, CUI_CORNERS(3), c->word[sd->tone == 1 ? 0 : 1]);
+    }
+    if (sd->sel1 > sd->sel0 || sd->sel_eol) {
+        float sx0 = cui__text_width(ui, CUI_FONT_MONO, size, sd->text, sd->sel0, true);
+        float sx1 = cui__text_width(ui, CUI_FONT_MONO, size, sd->text, sd->sel1, true);
+        if (sd->sel_eol) sx1 += c->cw * 0.6f;   /* the newline is selected too */
+        if (sx1 > sx0) cui_draw_rect(ui, (cui_rect){ x + sx0, y, sx1 - sx0, c->row_h }, CUI_CORNERS(2), c->sel);
     }
     if (c->syntax && sd->ntok > 0) {
         float px = x;
@@ -970,12 +1025,10 @@ static void cui__paint_diff_head(cui_ctx *ui, cui_node *n, void *data) {
 /* The view                                                                 */
 /* ------------------------------------------------------------------------ */
 
-/* Display copy of a line for one side of a row: tabs to 4 column stops,
- * control characters to spaces, the marks moved along. */
-static void cui__diff_side_fill(cui_ctx *ui, const cui__diff *D, int side, int line, const char *lang, cui__diff_side *out) {
-    const cui__dline *l = &D->lines[side][line];
-    const char *src = D->text[side] + l->off;
-    int n = (int)l->len;
+/* Display copy of a line: tabs to 4 column stops, control characters to spaces,
+ * plus the source-to-display byte map (length *out_src_len + 1). */
+static int cui__diff_expand_line(cui_ctx *ui, const char *src, int full_len, int *out_src_len, char **out_dst, int **out_map) {
+    int n = full_len;
     if (n > CUI__DIFF_DRAW_MAX) {
         n = CUI__DIFF_DRAW_MAX;
         for (int k = 0; k < 3 && n > 0 && ((uint8_t)src[n] & 0xC0) == 0x80; k++) n--;   /* at a character boundary */
@@ -994,9 +1047,30 @@ static void cui__diff_side_fill(cui_ctx *ui, const cui__diff *D, int side, int l
     }
     map[n] = o;
     dst[o] = 0;
+    *out_src_len = n;
+    *out_dst = dst;
+    *out_map = map;
+    return o;
+}
+
+/* Display copy of a line for one side of a row: tabs to 4 column stops,
+ * control characters to spaces, the marks and selection moved along. */
+static void cui__diff_side_fill(cui_ctx *ui, const cui__diff *D, int side, int line, const char *lang,
+                                int sel_raw0, int sel_raw1, bool sel_eol, cui__diff_side *out) {
+    const cui__dline *l = &D->lines[side][line];
+    const char *src = D->text[side] + l->off;
+    int n = 0;
+    char *dst = NULL;
+    int *map = NULL;
+    int o = cui__diff_expand_line(ui, src, (int)l->len, &n, &dst, &map);
     out->text = dst;
     out->len = o;
     out->num = line + 1;
+    if (sel_raw1 > sel_raw0 || sel_eol) {
+        out->sel0 = map[CUI_CLAMP(sel_raw0, 0, n)];
+        out->sel1 = map[CUI_CLAMP(sel_raw1, 0, n)];
+        out->sel_eol = sel_eol;
+    }
     /* marks */
     int rf = D->rfirst[side][line], rc = D->rcount[side][line];
     if (rf >= 0 && rc > 0) {
@@ -1127,6 +1201,7 @@ static void cui__dvf_rediff(cui__dvf *f, const char *old_text, const char *new_t
     if (c->expanded) memset(c->expanded, 0, (size_t)c->nexpanded);
     if (s->current >= D->nblocks) s->current = D->nblocks - 1;
     s->max_w = 0;
+    cui__dsel_clear(s);
 }
 
 /* the rows, rebuilt when the diff, the mode or a fold changes; the line at the top stays in
@@ -1141,6 +1216,7 @@ static void cui__dvf_rows(cui__dvf *f) {
         top_a = c->rows[ti].a; top_b = c->rows[ti].b;
     }
     cui__dr_build(f->ui, c, f->split, f->context, f->nofold);
+    cui__dsel_clear(f->s);
     if (top_a >= 0 || top_b >= 0) {
         int ti = 0;
         for (; ti < c->nrows; ti++) {
@@ -1165,24 +1241,297 @@ static void cui__dvf_caller_current(cui__dvf *f) {
     }
 }
 
-/* the pointer: the row under it; a click opens a fold or selects a change */
+/* Maps an x offset relative to a line's text start to a UTF-8 byte offset in the original line. */
+static int cui__diff_hit_byte(cui_ctx *ui, float size, const cui__diff *D, int side, int line, float rel_x) {
+    const cui__dline *l = &D->lines[side][line];
+    int full_len = (int)l->len;
+    if (full_len <= 0 || rel_x <= 0) return 0;
+    const char *src = D->text[side] + l->off;
+    int n = 0;
+    char *dst = NULL;
+    int *map = NULL;
+    int o = cui__diff_expand_line(ui, src, full_len, &n, &dst, &map);
+    if (o <= 0) return 0;
+    cui__text_cluster *clusters = cui__frame_alloc(ui, ((size_t)o + 1) * sizeof *clusters);
+    int nc = cui__text_clusters(ui, CUI_FONT_MONO, size, dst, o, true, clusters);
+    int disp_off = o;
+    for (int k = 0; k < nc; k++) {
+        if (rel_x < clusters[k].x + clusters[k].w * 0.5f) { disp_off = clusters[k].start; break; }
+    }
+    if (disp_off >= o) return full_len;
+    for (int i = 0; i < n;) {
+        int next = src[i] == '\t' ? i + 1 : cui__utf8_next(src, n, i);
+        if (disp_off <= map[i]) return i;
+        if (disp_off < map[next]) {
+            if (src[i] == '\t') return disp_off < (map[i] + map[next] + 1) / 2 ? i : next;
+            return i;
+        }
+        i = next;
+    }
+    return full_len;
+}
+
+static int cui__dsel_char_class(unsigned char c) { return cui__edit_is_word(c) ? 1 : (c == ' ' || c == '\t') ? 2 : 3; }
+
+/* The word, space run or symbol at byte on (side, line) for double-click selection. */
+static void cui__dsel_word_at(const cui__diff *D, int side, int line, int byte, int *a, int *b) {
+    const cui__dline *l = &D->lines[side][line];
+    const char *s = D->text[side] + l->off;
+    int len = (int)l->len;
+    if (len <= 0) { *a = *b = 0; return; }
+    int at = byte >= len ? cui__utf8_prev(s, len) : byte;
+    if (at < 0) { *a = *b = 0; return; }
+    int k = cui__dsel_char_class((unsigned char)s[at]);
+    if (k == 3) { *a = at; *b = cui__utf8_next(s, len, at); return; }
+    int i = at, j = at;
+    while (i > 0 && cui__dsel_char_class((unsigned char)s[i - 1]) == k) i--;
+    while (j < len && cui__dsel_char_class((unsigned char)s[j]) == k) j++;
+    *a = i; *b = j;
+}
+
+static void cui__dsel_line_range(const cui__dvf *f, int row, int sel_side, cui__dsel_pos *a, cui__dsel_pos *b) {
+    *a = (cui__dsel_pos){ row, 0 };
+    if (row + 1 < f->nrows) { *b = (cui__dsel_pos){ row + 1, 0 }; return; }
+    int ls = 0, ln = 0;
+    int len = cui__diff_row_line(&f->c->rows[row], f->split, sel_side, &ls, &ln) ? (int)f->D->lines[ls][ln].len : 0;
+    *b = (cui__dsel_pos){ row, len };
+}
+
+/* Maps a screen point to a selection position on sel_side (0/1 in split mode, -1 in inline). */
+static cui__dsel_pos cui__dvf_hit_pos(const cui__dvf *f, cui_rect sr, cui_rect cr, int sel_side, float mx, float my) {
+    if (f->nrows <= 0) return (cui__dsel_pos){ 0, 0 };
+    float fy = (my - cr.y - CUI__DIFF_INSET) / f->row_h;
+    if (fy < 0) return (cui__dsel_pos){ 0, 0 };
+    int ri = (int)floorf(fy);
+    if (ri >= f->nrows) {
+        int last = f->nrows - 1, ls = 0, ln = 0;
+        int len = cui__diff_row_line(&f->c->rows[last], f->split, sel_side, &ls, &ln) ? (int)f->D->lines[ls][ln].len : 0;
+        return (cui__dsel_pos){ last, len };
+    }
+    int ls = 0, ln = 0;
+    if (!cui__diff_row_line(&f->c->rows[ri], f->split, sel_side, &ls, &ln)) return (cui__dsel_pos){ ri, 0 };
+    cui__diff_cols cl;
+    cui__diff_cols_for(f->split, f->gutter, f->cw, sr.w, f->split ? sel_side : 0, &cl);
+    float last_hx = sr.x - cr.x;   /* matches the scroll_x painted last frame */
+    float cmx = cui__clampf(mx, sr.x + cl.text, sr.x + cl.right);
+    float rel_x = (cmx - (sr.x + cl.text)) + last_hx;
+    return (cui__dsel_pos){ ri, cui__diff_hit_byte(f->ui, f->size, f->D, ls, ln, rel_x) };
+}
+
+/* Copies the active text selection to the clipboard; returns false when nothing is selected. */
+static bool cui__dsel_copy(const cui__dvf *f) {
+    cui__diff_state *s = f->s;
+    cui__dsel_pos lo, hi;
+    if (!cui__dsel_range(s, &lo, &hi)) return false;
+    const cui__diff_cache *c = f->c;
+    size_t total = 0;
+    int emitted = 0, last_real = -1;
+    for (int i = lo.row; i <= hi.row && i < c->nrows; i++) {
+        int ls = 0, ln = 0;
+        if (!cui__diff_row_line(&c->rows[i], f->split, s->sel_side, &ls, &ln)) continue;
+        int flen = (int)f->D->lines[ls][ln].len;
+        int a = i == lo.row ? CUI_CLAMP(lo.byte, 0, flen) : 0;
+        int b = i == hi.row ? CUI_CLAMP(hi.byte, 0, flen) : flen;
+        if (b < a) b = a;
+        if (emitted > 0) total++;
+        total += (size_t)(b - a);
+        emitted++;
+        last_real = i;
+    }
+    if (emitted == 0) return false;
+    bool trailing_nl = hi.byte == 0 && last_real < hi.row;
+    if (trailing_nl) total++;
+    char *buf = cui__alloc(f->ui, total + 1);
+    if (!buf) return true;
+    size_t pos = 0;
+    emitted = 0;
+    for (int i = lo.row; i <= hi.row && i < c->nrows; i++) {
+        int ls = 0, ln = 0;
+        if (!cui__diff_row_line(&c->rows[i], f->split, s->sel_side, &ls, &ln)) continue;
+        const cui__dline *l = &f->D->lines[ls][ln];
+        int flen = (int)l->len;
+        int a = i == lo.row ? CUI_CLAMP(lo.byte, 0, flen) : 0;
+        int b = i == hi.row ? CUI_CLAMP(hi.byte, 0, flen) : flen;
+        if (b < a) b = a;
+        if (emitted > 0) buf[pos++] = '\n';
+        if (b > a) { memcpy(buf + pos, f->D->text[ls] + l->off + a, (size_t)(b - a)); pos += (size_t)(b - a); }
+        emitted++;
+    }
+    if (trailing_nl) buf[pos++] = '\n';
+    buf[pos] = 0;
+    cui_clipboard_set(f->ui, buf);
+    cui__free(f->ui, buf);
+    return true;
+}
+
+/* Selects every visible line on the active side (split: current side or new; inline: all). */
+static void cui__dsel_select_all(const cui__dvf *f) {
+    if (f->nrows <= 0) return;
+    cui__diff_state *s = f->s;
+    int side = -1;
+    if (f->split) {
+        if (s->sel_active && (s->sel_side == 0 || s->sel_side == 1)) side = s->sel_side;
+        else side = f->D->n[1] > 0 ? 1 : 0;
+    }
+    int first_r = -1, last_r = -1, last_len = 0;
+    for (int i = 0; i < f->nrows; i++) {
+        int ls = 0, ln = 0;
+        if (!cui__diff_row_line(&f->c->rows[i], f->split, side, &ls, &ln)) continue;
+        if (first_r < 0) first_r = i;
+        last_r = i;
+        last_len = (int)f->D->lines[ls][ln].len;
+    }
+    if (first_r < 0) return;
+    s->sel_active = true;
+    s->sel_side = side;
+    s->sel_a = (cui__dsel_pos){ first_r, 0 };
+    s->sel_b = (cui__dsel_pos){ last_r, last_len };
+    s->drag = 0;
+    s->dragged = false;
+}
+
+/* the pointer: row hover, text drag selection (char/word/line), fold click, change click */
 static void cui__dvf_pointer(cui__dvf *f) {
     cui_ctx *ui = f->ui;
     cui__diff_cache *c = f->c;
-    f->lr = cui__interact(ui, f->lid, CUI_IF_FOCUSABLE);
+    cui__diff_state *s = f->s;
+    f->lr = cui__interact(ui, f->lid, CUI_IF_FOCUSABLE | CUI_IF_DRAG);
     cui_rect cr = cui__prev_rect(ui, f->lid);
+    cui_rect sr = cui__prev_rect(ui, f->sid);
     f->hover_row = -1;
     if (cr.h > 0 && f->lr.hovered) {
         float fy = (ui->my - cr.y - CUI__DIFF_INSET) / f->row_h;
         int ri = (int)floorf(fy);
         if (fy >= 0 && ri < f->nrows) f->hover_row = ri;
     }
-    if (f->hover_row >= 0 && c->rows[f->hover_row].kind == CUI_DIFF_ROW_FOLD) cui__set_cursor(ui, CUI_CURSOR_HAND);
-    if (f->lr.clicked && f->hover_row >= 0) {
+    if (cui_is_disabled(ui) || f->nrows <= 0) {
+        s->drag = 0; s->dragged = false;
+        if (f->nrows <= 0) s->sel_active = false;
+        return;
+    }
+    bool has_geom = sr.w > 0 && sr.h > 0 && cr.h > 0;
+    /* press: start character, word (double-click) or line (triple-click) selection; fold rows wait for click */
+    if (has_geom && f->lr.hovered && ui->mpressed[0]) {
+        bool on_fold = f->hover_row >= 0 && c->rows[f->hover_row].kind == CUI_DIFF_ROW_FOLD;
+        s->press_x = ui->mx; s->press_y = ui->my;
+        s->dragged = false;
+        if (on_fold) {
+            s->drag = 0;
+        } else {
+            int side = f->split ? ((ui->mx - sr.x) > floorf(sr.w * 0.5f) ? 1 : 0) : -1;
+            cui__dsel_pos pos = cui__dvf_hit_pos(f, sr, cr, side, ui->mx, ui->my);
+            int clicks = ui->click_count;
+            bool shift = (ui->mods & CUI_MOD_SHIFT) != 0;
+            if (clicks >= 3) {
+                int ls = 0, ln = 0;
+                if (cui__diff_row_line(&c->rows[pos.row], f->split, side, &ls, &ln)) {
+                    cui__dsel_line_range(f, pos.row, side, &s->drag_a, &s->drag_b);
+                    s->sel_side = side; s->sel_a = s->drag_a; s->sel_b = s->drag_b;
+                    s->sel_active = true; s->drag = 3; s->dragged = true;
+                } else {
+                    s->drag = 0;
+                }
+            } else if (clicks == 2) {
+                int ls = 0, ln = 0;
+                if (cui__diff_row_line(&c->rows[pos.row], f->split, side, &ls, &ln)) {
+                    int wa = 0, wb = 0;
+                    cui__dsel_word_at(f->D, ls, ln, pos.byte, &wa, &wb);
+                    s->drag_a = (cui__dsel_pos){ pos.row, wa };
+                    s->drag_b = (cui__dsel_pos){ pos.row, wb };
+                    s->sel_side = side; s->sel_a = s->drag_a; s->sel_b = s->drag_b;
+                    s->sel_active = true; s->drag = 2; s->dragged = (wa != wb);
+                } else {
+                    s->drag = 0;
+                }
+            } else if (shift && s->sel_active && s->sel_side == side) {
+                s->sel_b = pos;
+                s->drag = 1;
+                s->dragged = cui__dsel_cmp(s->sel_a, s->sel_b) != 0;
+            } else {
+                s->sel_side = side;
+                s->sel_a = s->sel_b = pos;
+                s->sel_active = true;
+                s->drag = 1;
+            }
+        }
+    }
+    /* active drag: extend selection and auto-scroll past viewport edges */
+    if (has_geom && s->drag && f->lr.active && (ui->mdown[0] || ui->mreleased[0]) && !ui->mpressed[0]) {
+        bool past_deadzone = s->dragged || fabsf(ui->mx - s->press_x) > 3.0f || fabsf(ui->my - s->press_y) > 3.0f;
+        if (past_deadzone) {
+            if (ui->mdown[0]) {
+                float dt = cui__animation_dt(ui);
+                float max_y = CUI_MAX(0.0f, f->content_h - f->view_h);
+                if (ui->my < sr.y || ui->my > sr.y + sr.h) {
+                    float dist = ui->my < sr.y ? sr.y - ui->my : ui->my - (sr.y + sr.h);
+                    float step = dt * f->row_h * (8.0f + 10.0f * dist / f->row_h);
+                    f->ss->ty = cui__clampf(f->ss->ty + (ui->my < sr.y ? -step : step), 0, max_y);
+                    f->ss->last_activity = ui->time;
+                    ui->animating = true;
+                }
+                if (s->drag != 3 && f->ss->content_w > f->ss->view_w) {
+                    cui__diff_cols cl;
+                    cui__diff_cols_for(f->split, f->gutter, f->cw, sr.w, f->split ? s->sel_side : 0, &cl);
+                    float tx0 = sr.x + cl.text, tx1 = sr.x + cl.right;
+                    if (ui->mx < tx0 || ui->mx > tx1) {
+                        float dist = ui->mx < tx0 ? tx0 - ui->mx : ui->mx - tx1;
+                        float step = dt * f->cw * (12.0f + dist);
+                        float max_x = CUI_MAX(0.0f, f->ss->content_w - f->ss->view_w);
+                        f->ss->tx = cui__clampf(f->ss->tx + (ui->mx < tx0 ? -step : step), 0, max_x);
+                        f->ss->last_activity = ui->time;
+                        ui->animating = true;
+                    }
+                }
+            }
+            cui__dsel_pos pos = cui__dvf_hit_pos(f, sr, cr, s->sel_side, ui->mx, ui->my);
+            if (s->drag == 1) {
+                s->sel_b = pos;
+                s->dragged = true;
+            } else if (s->drag == 2) {
+                cui__dsel_pos a = pos, b = pos;
+                int ls = 0, ln = 0;
+                if (cui__diff_row_line(&c->rows[pos.row], f->split, s->sel_side, &ls, &ln)) {
+                    int wa = 0, wb = 0;
+                    cui__dsel_word_at(f->D, ls, ln, pos.byte, &wa, &wb);
+                    a = (cui__dsel_pos){ pos.row, wa };
+                    b = (cui__dsel_pos){ pos.row, wb };
+                }
+                if (cui__dsel_cmp(a, s->drag_a) < 0) { s->sel_a = s->drag_b; s->sel_b = a; }
+                else { s->sel_a = s->drag_a; s->sel_b = cui__dsel_cmp(b, s->drag_b) > 0 ? b : s->drag_b; }
+                s->dragged = true;
+            } else if (s->drag == 3) {
+                cui__dsel_pos a, b;
+                cui__dsel_line_range(f, pos.row, s->sel_side, &a, &b);
+                if (cui__dsel_cmp(a, s->drag_a) < 0) { s->sel_a = s->drag_b; s->sel_b = a; }
+                else { s->sel_a = s->drag_a; s->sel_b = cui__dsel_cmp(b, s->drag_b) > 0 ? b : s->drag_b; }
+                s->dragged = true;
+            }
+        }
+    }
+    /* cursor */
+    if (s->drag && f->lr.active && ui->mdown[0]) {
+        cui__set_cursor(ui, CUI_CURSOR_TEXT);
+    } else if (f->lr.hovered && f->hover_row >= 0) {
+        if (c->rows[f->hover_row].kind == CUI_DIFF_ROW_FOLD) {
+            cui__set_cursor(ui, CUI_CURSOR_HAND);
+        } else if (has_geom) {
+            int hs = f->split ? ((ui->mx - sr.x) > floorf(sr.w * 0.5f) ? 1 : 0) : -1;
+            int ls = 0, ln = 0;
+            if (cui__diff_row_line(&c->rows[f->hover_row], f->split, hs, &ls, &ln)) {
+                cui__diff_cols cl;
+                cui__diff_cols_for(f->split, f->gutter, f->cw, sr.w, f->split ? hs : 0, &cl);
+                if (ui->mx >= sr.x + cl.text - 4.0f) cui__set_cursor(ui, CUI_CURSOR_TEXT);
+            }
+        }
+    }
+    /* plain click (no text drag): open a fold or select a change */
+    if (f->lr.clicked && !s->dragged && f->hover_row >= 0 &&
+        fabsf(ui->mx - s->press_x) <= 3.0f && fabsf(ui->my - s->press_y) <= 3.0f) {
         const cui__drow *r = &c->rows[f->hover_row];
         if (r->kind == CUI_DIFF_ROW_FOLD && r->gap >= 0 && r->gap < c->nexpanded) { c->expanded[r->gap] = 1; f->rebuild = true; }
         else if (r->change >= 0) f->s->current = r->change;
     }
+    if (!ui->mdown[0]) { s->drag = 0; s->dragged = false; }
 }
 
 /* the next or previous change; with none selected, from where the view is: the first change
@@ -1201,13 +1550,22 @@ static void cui__dvf_step(cui__dvf *f, int step) {
 }
 
 /* keys while focused: N and P (or Alt+arrows) step through the changes, arrows, pages, Home
- * and End scroll, E opens every fold (Shift+E folds again), Escape clears the selection */
+ * and End scroll, E opens every fold (Shift+E folds again), Primary+A selects all, Primary+C
+ * copies the text selection, Escape clears the text selection or the selected change */
 static void cui__dvf_keys(cui__dvf *f) {
     cui_ctx *ui = f->ui;
     cui_scroll_state *ss = f->ss;
     float row_h = f->row_h, view_h = f->view_h;
     int mods = ui->mods;
     bool alt = (mods & CUI_MOD_ALT) != 0, cmd = (mods & (CUI_MOD_CTRL | CUI_MOD_SUPER)) != 0;
+    bool prim = (mods & CUI_MOD_PRIMARY) != 0, shift = (mods & CUI_MOD_SHIFT) != 0;
+    if (prim && !alt && !shift && cui_key_pressed(ui, CUI_KEY_A)) {
+        cui__dsel_select_all(f);
+        ui->kpressed[CUI_KEY_A] = 0;
+    }
+    if (prim && !alt && !shift && cui_key_pressed(ui, CUI_KEY_C) && cui__dsel_copy(f)) {
+        ui->kpressed[CUI_KEY_C] = 0;
+    }
     int step = 0;
     if (!cmd && ((!alt && cui_key_pressed(ui, CUI_KEY_N)) || (alt && cui_key_pressed(ui, CUI_KEY_DOWN)))) step = 1;
     if (!cmd && ((!alt && cui_key_pressed(ui, CUI_KEY_P)) || (alt && cui_key_pressed(ui, CUI_KEY_UP)))) step = -1;
@@ -1226,11 +1584,20 @@ static void cui__dvf_keys(cui__dvf *f) {
         if (cui_key_pressed(ui, CUI_KEY_LEFT)) dx = -f->cw * 8;
         if (dx != 0) { ss->tx = CUI_MAX(0, ss->tx + dx); ui->animating = true; }
         if (cui_key_pressed(ui, CUI_KEY_E) && f->c->nexpanded > 0) {
-            memset(f->c->expanded, (mods & CUI_MOD_SHIFT) ? 0 : 1, (size_t)f->c->nexpanded);   /* Shift+E folds again */
+            memset(f->c->expanded, shift ? 0 : 1, (size_t)f->c->nexpanded);   /* Shift+E folds again */
             f->rebuild = true;
         }
     }
-    if (cui_key_pressed(ui, CUI_KEY_ESCAPE) && f->s->current >= 0) { f->s->current = -1; ui->kpressed[CUI_KEY_ESCAPE] = 0; }
+    if (cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
+        cui__dsel_pos lo, hi;
+        if (cui__dsel_range(f->s, &lo, &hi)) {
+            cui__dsel_clear(f->s);
+            ui->kpressed[CUI_KEY_ESCAPE] = 0;
+        } else if (f->s->current >= 0) {
+            f->s->current = -1;
+            ui->kpressed[CUI_KEY_ESCAPE] = 0;
+        }
+    }
 }
 
 /* scroll to the selected change, once the scroll area has laid out these rows (it clamps to
@@ -1280,6 +1647,10 @@ static cui__diff_common *cui__dvf_common(cui__dvf *f, cui_color bg, bool dark) {
     cm->marker = ui->accent == CUI_ACCENT_NEUTRAL ? fg : CUI_C(ui, ACCENT);
     cm->line = CUI_C(ui, BORDER);
     cm->bg = bg;
+    cui_color acc = ui->accent == CUI_ACCENT_NEUTRAL ? cui_oklch(0.6f, 0.13f, 250, 1) : CUI_C(ui, ACCENT);
+    cm->sel = ui->focus == f->lid
+        ? cui_alpha(acc, dark ? 0.34f : (ui->accent == CUI_ACCENT_NEUTRAL ? 0.28f : 0.26f))
+        : cui_alpha(fg, dark ? 0.12f : 0.08f);
     if (f->lang) cui__syntax_colors(ui, cm->colors);
     return cm;
 }
@@ -1313,16 +1684,38 @@ static void cui__dvf_build_row(cui__dvf *f, cui__diff_common *cm, int i) {
     p->hidden = r->hidden;
     p->hover = i == f->hover_row ? s->hover : 0;
     if (r->kind != CUI_DIFF_ROW_FOLD) {
+        cui__dsel_pos lo, hi;
+        bool row_sel = cui__dsel_range(s, &lo, &hi) && i >= lo.row && i <= hi.row;
         if (f->split) {
-            if (r->a >= 0) cui__diff_side_fill(ui, f->D, 0, r->a, f->lang, &p->side[0]);
-            if (r->b >= 0) cui__diff_side_fill(ui, f->D, 1, r->b, f->lang, &p->side[1]);
+            for (int t = 0; t < 2; t++) {
+                int ln = t == 0 ? r->a : r->b;
+                if (ln < 0) continue;
+                int s0 = 0, s1 = 0;
+                bool eol = false;
+                if (row_sel && s->sel_side == t) {
+                    int flen = (int)f->D->lines[t][ln].len;
+                    s0 = i == lo.row ? CUI_CLAMP(lo.byte, 0, flen) : 0;
+                    s1 = i == hi.row ? CUI_CLAMP(hi.byte, 0, flen) : flen;
+                    eol = i < hi.row;
+                }
+                cui__diff_side_fill(ui, f->D, t, ln, f->lang, s0, s1, eol, &p->side[t]);
+            }
             p->side[0].tone = r->a < 0 ? 3 : r->kind == CUI_DIFF_ROW_SAME ? 0 : 1;
             p->side[1].tone = r->b < 0 ? 3 : r->kind == CUI_DIFF_ROW_SAME ? 0 : 2;
             for (int t = 0; t < 2; t++)
                 if (p->side[t].len > 0) s->max_w = CUI_MAX(s->max_w, (double)cui__text_width(ui, CUI_FONT_MONO, f->size, p->side[t].text, p->side[t].len, true));
         } else {
             int sd = r->a >= 0 ? 0 : 1;
-            cui__diff_side_fill(ui, f->D, sd, sd ? r->b : r->a, f->lang, &p->side[0]);
+            int ln = sd ? r->b : r->a;
+            int s0 = 0, s1 = 0;
+            bool eol = false;
+            if (row_sel) {
+                int flen = (int)f->D->lines[sd][ln].len;
+                s0 = i == lo.row ? CUI_CLAMP(lo.byte, 0, flen) : 0;
+                s1 = i == hi.row ? CUI_CLAMP(hi.byte, 0, flen) : flen;
+                eol = i < hi.row;
+            }
+            cui__diff_side_fill(ui, f->D, sd, ln, f->lang, s0, s1, eol, &p->side[0]);
             p->side[0].num = r->a >= 0 ? r->a + 1 : 0;
             p->side[1].num = r->b >= 0 ? r->b + 1 : 0;
             p->side[0].tone = r->kind == CUI_DIFF_ROW_REMOVED ? 1 : r->kind == CUI_DIFF_ROW_ADDED ? 2 : 0;
@@ -1365,7 +1758,7 @@ static void cui__dvf_build_body(cui__dvf *f, cui__diff_common *cm) {
     cn->w = CUI_FILL;
     cn->min_w = extra > 0 ? view_w + extra : 0;
     cn->h = CUI_PX(CUI_MAX(f->content_h, view_h));
-    cui__mark_interactive(ui, content, CUI_IF_FOCUSABLE);
+    cui__mark_interactive(ui, content, CUI_IF_FOCUSABLE | CUI_IF_DRAG);
     if (f->split && nrows > 0) {
         cn->paint = cui__paint_diff_divider;
         cn->paint_data = cm;
@@ -1451,9 +1844,10 @@ static cui_diff_result cui__diff_view_ex_body(cui_ctx *ui, const char *id_str, c
 
     /* input */
     cui__dvf_pointer(&f);
-    if (ui->focus == f.lid) cui__dvf_keys(&f);
+    if (ui->focus == f.lid && !cui__layer_covered(ui)) cui__dvf_keys(&f);
     if (f.rebuild) {
         cui__dr_build(ui, c, f.split, f.context, f.nofold);
+        cui__dsel_clear(s);
         f.nrows = c->nrows;
         f.content_h = (float)f.nrows * f.row_h + 2 * CUI__DIFF_INSET;
         f.hover_row = -1;

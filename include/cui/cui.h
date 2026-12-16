@@ -1765,7 +1765,11 @@ CUI_API void cui_code_editor_find_replace(cui_ctx *ui, const char *id, const cha
  *
  * With the view focused: N or Alt+Down goes to the next change, P or Alt+Up to
  * the previous one, arrows and Page Up/Down scroll, E opens every fold and
- * Shift+E folds them again, Esc clears the selected change. A click on a
+ * Shift+E folds them again, Primary+A selects all visible lines on the active
+ * side, Primary+C copies the text selection, and Esc clears the text selection
+ * (or, with none, the selected change). Dragging selects text (locked to one
+ * side in split mode, skipping fillers and folds); double-clicking selects a
+ * word, triple-clicking a line, Shift+click extends, and a plain click on a
  * change selects it. Only the rows in sight are built. */
 typedef enum cui_diff_mode { CUI_DIFF_SPLIT = 0, CUI_DIFF_INLINE = 1 } cui_diff_mode;
 typedef struct cui_diff_opts {

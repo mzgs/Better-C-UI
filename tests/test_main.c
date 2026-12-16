@@ -6849,6 +6849,148 @@ static void test_diff(void) {
     d2.a = NULL; d2.b = "only new\n";
     run(ui, build_diff, &d2, 2);
     CHECK(d2.r.added == 1 && d2.r.removed == 0);
+
+    /* text selection and copy: split sides, fillers, inline, double/triple click, Shift+click, Ctrl/Cmd+A/C, Esc, tabs/UTF-8 */
+    {
+        const char *sa = "alpha beta\nold_removed\ncommon_mid\nold_only\n\tcaf\xc3\xa9 world\n";
+        const char *sb = "alpha gamma\nadded_one\nadded_two\ncommon_mid\n\tcaf\xc3\xa9 world\n";
+        int sel_cur = -1;
+        diff_ctx ds = { sa, sb, CUI_DIFF_SPLIT, &sel_cur, true, 0, { 0 } };
+        run(ui, build_diff, &ds, 3);
+        cui_rect r = rect_of(ui, cui_make_id(ui, "dv"));
+        float rh = roundf(12 * 1.75f);
+        float top_y = r.y + 1 + 4;
+        float cw = cui_measure_text(ui, CUI_FONT_MONO, 12, "0000000000000000", 16).width / 16.0f;
+        float gutter = 2 * cw;
+        float half = floorf((r.w - 2) * 0.5f);
+        float left_tx = r.x + 1 + 10 + gutter + 8 + cw + 8;
+        float right_tx = r.x + 1 + half + 1 + 10 + gutter + 8 + cw + 8;
+
+        /* hovering over code text uses the text cursor */
+        cui_input_mouse_move(ui, right_tx + cw * 2, top_y + rh * 0.5f);
+        run(ui, build_diff, &ds, 1);
+        CHECK(cui_get_cursor(ui) == CUI_CURSOR_TEXT);
+
+        /* plain click on a changed row selects the change hunk and leaves text selection empty */
+        g_clip[0] = 0;
+        click_at(ui, build_diff, &ds, right_tx + cw * 2, top_y + rh * 0.5f);
+        CHECK(sel_cur == 0);
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(g_clip[0] == 0);
+
+        /* right-side drag across rows 0..4 skips row 4's right filler ("old_only") */
+        cui_input_mouse_move(ui, right_tx + cw * 6, top_y + rh * 0.5f);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_move(ui, right_tx + cw * 5, top_y + rh * 5.5f);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+        run(ui, build_diff, &ds, 1);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(strcmp(g_clip, "gamma\nadded_one\nadded_two\ncommon_mid\n\tc") == 0);
+
+        /* Escape clears text selection first, then second Escape clears the selected change */
+        diff_key(ui, &ds, CUI_KEY_ESCAPE, 0);
+        CHECK(sel_cur == 0);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(g_clip[0] == 0);
+        diff_key(ui, &ds, CUI_KEY_ESCAPE, 0);
+        CHECK(sel_cur == -1);
+
+        /* left-side drag stays locked to old text even if pointer crosses divider, skipping left filler */
+        cui_input_mouse_move(ui, left_tx, top_y + rh * 0.5f);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_move(ui, right_tx + 80, top_y + rh * 3.5f);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+        run(ui, build_diff, &ds, 1);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(strcmp(g_clip, "alpha beta\nold_removed\ncommon_mid") == 0);
+
+        /* double-click selects a word ("gamma") */
+        cui_input_mouse_move(ui, right_tx + cw * 7.5f, top_y + rh * 0.5f);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true); run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false); run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true); run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false); run(ui, build_diff, &ds, 1);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(strcmp(g_clip, "gamma") == 0);
+
+        /* triple-click selects the whole line including newline */
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true); run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false); run(ui, build_diff, &ds, 1);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(strcmp(g_clip, "alpha gamma\n") == 0);
+
+        /* Shift+click extends selection from prior click anchor on the same side */
+        run(ui, build_diff, &ds, 40);   /* expire multi-click timer */
+        click_at(ui, build_diff, &ds, right_tx + cw * 0.1f, top_y + rh * 1.5f);
+        cui_input_mouse_move(ui, right_tx + cw * 5.0f, top_y + rh * 2.5f);
+        run(ui, build_diff, &ds, 1);
+        cui_input_key(ui, CUI_KEY_NONE, false, CUI_MOD_SHIFT);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true); run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false); run(ui, build_diff, &ds, 1);
+        cui_input_key(ui, CUI_KEY_NONE, false, 0);
+        run(ui, build_diff, &ds, 1);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(strcmp(g_clip, "added_one\nadded") == 0);
+
+        /* tab and UTF-8 line: selecting past expanded tab copies real '\t' and intact UTF-8 */
+        run(ui, build_diff, &ds, 40);
+        cui_input_mouse_move(ui, right_tx + cw * 0.1f, top_y + rh * 5.5f);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true); run(ui, build_diff, &ds, 1);
+        cui_input_mouse_move(ui, right_tx + cw * 20.0f, top_y + rh * 5.5f);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false); run(ui, build_diff, &ds, 1);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(strcmp(g_clip, "\tcaf\xc3\xa9 world") == 0);
+
+        /* Primary+A selects all visible lines of the active split side */
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_A, CUI_MOD_PRIMARY);
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(strcmp(g_clip, "alpha gamma\nadded_one\nadded_two\ncommon_mid\n\tcaf\xc3\xa9 world") == 0);
+
+        /* switching to inline clears the prior selection; inline drag & Primary+A copy clean line text */
+        ds.mode = CUI_DIFF_INLINE;
+        run(ui, build_diff, &ds, 2);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(g_clip[0] == 0);
+        float inl_tx = r.x + 1 + 10 + gutter + 10 + gutter + 8 + cw + 8;
+        cui_input_mouse_move(ui, inl_tx + cw * 6.0f, top_y + rh * 0.5f);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true); run(ui, build_diff, &ds, 1);
+        cui_input_mouse_move(ui, inl_tx + cw * 5.0f, top_y + rh * 2.5f);
+        run(ui, build_diff, &ds, 1);
+        cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false); run(ui, build_diff, &ds, 1);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(strcmp(g_clip, "beta\nold_removed\nalpha") == 0);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_A, CUI_MOD_PRIMARY);
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(strcmp(g_clip, "alpha beta\nold_removed\nalpha gamma\nadded_one\nadded_two\ncommon_mid\nold_only\n\tcaf\xc3\xa9 world") == 0);
+
+        /* changing the texts clears the selection */
+        ds.b = "alpha gamma\nchanged\n";
+        run(ui, build_diff, &ds, 2);
+        g_clip[0] = 0;
+        diff_key(ui, &ds, CUI_KEY_C, CUI_MOD_PRIMARY);
+        CHECK(g_clip[0] == 0);
+    }
     cui_destroy(ui);
 }
 
