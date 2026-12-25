@@ -707,7 +707,7 @@ bool cui__layer_covered(cui_ctx *ui) { return cui__layer_state(ui, NULL); }
 cui_interact cui__interact(cui_ctx *ui, cui_id id, int flags) {
     cui_interact r;
     memset(&r, 0, sizeof r);
-    if (cui_is_disabled(ui)) {
+    if (cui_is_disabled(ui) || ui->inert_depth > 0) {
         if (ui->focus == id) ui->focus = 0;
         if (ui->active == id) ui->active = 0;
         return r;
@@ -752,6 +752,7 @@ cui_interact cui__interact(cui_ctx *ui, cui_id id, int flags) {
 
 void cui__mark_interactive(cui_ctx *ui, int node, int flags) {
     (void)flags;
+    if (ui->inert_depth > 0) return;
     cui_node *n = cui__node(ui, node);
     n->flags |= CUI_NF_INTERACTIVE;
 }
@@ -761,7 +762,8 @@ void cui__mark_interactive(cui_ctx *ui, int node, int flags) {
 /* ------------------------------------------------------------------------ */
 
 float cui__animation_dt(cui_ctx *ui) {
-    return ui->dt > 0.1f ? 1.0f / 60.0f : ui->dt;
+    if (ui->idle_step > 0.0f) return CUI_MIN(ui->dt, ui->idle_step);
+    return ui->dt > 0.04f ? 1.0f / 60.0f : ui->dt;
 }
 
 /* Solve the time coordinate as well as the value: Bezier t is not elapsed time. */
@@ -932,6 +934,7 @@ void cui_begin_frame(cui_ctx *ui, float dt) {
     ui->id_depth = 0;
     ui->auto_counter[0] = 0;
     ui->disabled_depth = 0;
+    ui->inert_depth = 0;
     ui->disabled_n = 0;
     ui->layer_depth = 0;
     ui->current_layer = 0;
@@ -974,6 +977,7 @@ void cui_end_frame(cui_ctx *ui) {
     ui->text_in_len = 0;
     ui->text_in[0] = 0;
     ui->input_this_frame = false;
+    ui->idle_step = 0.0f;
     ui->drop_count = 0;
     ui->drop_used = 0;
     ui->drop_claimed = false;

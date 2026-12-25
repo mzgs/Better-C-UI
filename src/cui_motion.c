@@ -716,14 +716,14 @@ void cui_dock_end(cui_ctx *ui) {
 /* Tab bar                                                                  */
 /* ------------------------------------------------------------------------ */
 
-typedef struct { cui_transition x, w; bool init; } cui__tb_state;
+typedef struct { cui_spring x, w; float last_tx, last_tw; int last_sel; bool init; } cui__tb_state;
 typedef struct { float x, w; cui_color c; } cui__tb_paint;
 
 static void cui__paint_tab_bar(cui_ctx *ui, cui_node *n, void *data) {
     cui__tb_paint *p = data;
     if (p->w <= 0) return;
     cui_rect r = n->rect;
-    cui_draw_rect(ui, (cui_rect){ p->x, r.y + 6, p->w, r.h - 12 }, CUI_CORNERS((r.h - 12) * 0.5f), p->c);
+    cui_draw_rect(ui, (cui_rect){ r.x + p->x, r.y + 6, p->w, r.h - 12 }, CUI_CORNERS((r.h - 12) * 0.5f), p->c);
 }
 
 bool cui_tab_bar_ex(cui_ctx *ui, const char *id_str, const cui_tab_bar_item *items, int count, int *selected, const cui_tab_bar_opts *o) {
@@ -733,7 +733,7 @@ bool cui_tab_bar_ex(cui_ctx *ui, const char *id_str, const cui_tab_bar_item *ite
     cui_id id = cui_make_id(ui, id_str);
     cui__tb_state *st = cui_state(ui, id, sizeof *st);
     int sel = selected ? *selected : 0;
-    bool changed = false;
+    bool changed = false, key_nav = false;
     int n = cui__node_new(ui, id);
     cui_node *nd = &ui->nodes[n];
     nd->dir = CUI_ROW; nd->pad[0] = nd->pad[1] = nd->pad[2] = nd->pad[3] = 6; nd->gap = 4;
@@ -753,10 +753,10 @@ bool cui_tab_bar_ex(cui_ctx *ui, const char *id_str, const cui_tab_bar_item *ite
     for (int k = 0; k < count; k++) {
         cui_id iid = cui__hash(&k, sizeof k, id ^ 0x7AB);
         cui_interact r = cui__interact(ui, iid, CUI_IF_FOCUSABLE);
-        if ((r.clicked || r.keyboard_activate) && sel != k) { sel = k; changed = true; }
+        if ((r.clicked || r.keyboard_activate) && sel != k) { sel = k; changed = true; if (r.keyboard_activate) key_nav = true; }
         if (r.focused) {
-            if (cui_key_pressed(ui, CUI_KEY_RIGHT) && k + 1 < count) { sel = k + 1; changed = true; ui->focus = cui__hash(&sel, sizeof sel, id ^ 0x7AB); ui->kpressed[CUI_KEY_RIGHT] = 0; }
-            if (cui_key_pressed(ui, CUI_KEY_LEFT) && k > 0) { sel = k - 1; changed = true; ui->focus = cui__hash(&sel, sizeof sel, id ^ 0x7AB); ui->kpressed[CUI_KEY_LEFT] = 0; }
+            if (cui_key_pressed(ui, CUI_KEY_RIGHT) && k + 1 < count) { sel = k + 1; changed = true; key_nav = true; ui->focus = cui__hash(&sel, sizeof sel, id ^ 0x7AB); ui->kpressed[CUI_KEY_RIGHT] = 0; }
+            if (cui_key_pressed(ui, CUI_KEY_LEFT) && k > 0) { sel = k - 1; changed = true; key_nav = true; ui->focus = cui__hash(&sel, sizeof sel, id ^ 0x7AB); ui->kpressed[CUI_KEY_LEFT] = 0; }
         }
         bool on = k == sel;
         float *hv = cui_state(ui, iid, sizeof(float) * 2);
@@ -795,14 +795,33 @@ bool cui_tab_bar_ex(cui_ctx *ui, const char *id_str, const cui_tab_bar_item *ite
         }
         cui__close(ui);
         cui__focus_ring(ui, it, r.focus_visible ? 1.0f : 0.0f);
-        if (on) {
-            cui_rect ir = cui__prev_rect(ui, iid);
-            if (ir.w > 0) {
-                if (!st->init) { st->x.x = ir.x; st->w.x = ir.w; st->init = true; }
-                cui__transition(ui, &st->x, ir.x, cui__key_action(ui) ? 0 : CUI__T_TAB, CUI__EASE_STATE);
-                cui__transition(ui, &st->w, ir.w, cui__key_action(ui) ? 0 : CUI__T_TAB, CUI__EASE_STATE);
-                p->x = st->x.x; p->w = st->w.x;
+    }
+    if (sel >= 0 && sel < count) {
+        cui_id sid = cui__hash(&sel, sizeof sel, id ^ 0x7AB);
+        cui_rect br = cui__prev_rect(ui, id), ir = cui__prev_rect(ui, sid);
+        if (br.w > 0 && ir.w > 0) {
+            float tx = ir.x - br.x, tw = ir.w;
+            bool keyboard = key_nav || cui__key_action(ui);
+            if (!st->init) {
+                st->x = (cui_spring){ tx, 0 };
+                st->w = (cui_spring){ tw, 0 };
+                st->last_sel = sel; st->last_tx = tx; st->last_tw = tw;
+                st->init = true;
+            } else {
+                if (sel == st->last_sel) {
+                    st->x.x += tx - st->last_tx;
+                    st->w.x += tw - st->last_tw;
+                }
+                if (keyboard) {
+                    st->x = (cui_spring){ tx, 0 };
+                    st->w = (cui_spring){ tw, 0 };
+                } else {
+                    cui__spring(ui, &st->x, tx, 0.14f, 0.0f);
+                    cui__spring(ui, &st->w, tw, 0.14f, 0.0f);
+                }
+                st->last_sel = sel; st->last_tx = tx; st->last_tw = tw;
             }
+            p->x = st->x.x; p->w = CUI_MAX(0.0f, st->w.x);
         }
     }
     cui_pop_id(ui);

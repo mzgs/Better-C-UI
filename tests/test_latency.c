@@ -199,13 +199,34 @@ static void test_dropdown_duration(void) {
     cui_ctx *ui = latency_context();
     cui_id id = cui_make_id(ui, "dropdown");
     cui__popup_set(ui, id, true);
-    for (int i = 0; i < 9; i++) {
+    /* Native desktop menus open immediately on frame 1 with no scale or slide. */
+    cui_begin_frame(ui, 1.0f / 60);
+    CHECK(cui__popup_begin(ui, id, 0, CUI_PLACE_BOTTOM_START, 200, 6, 0, true));
+    cui_text(ui, "Ready"); cui__popup_end(ui);
+    cui_end_frame(ui);
+    cui_popup *p = cui__popup_get(ui, id, false);
+    cui_node *pn = NULL;
+    for (int i = 0; i < ui->node_count; i++) if (ui->nodes[i].id == id) { pn = &ui->nodes[i]; break; }
+    CHECK(p && p->s.x == 1.0f && pn && pn->opacity == 1.0f && pn->scale == 1.0f && pn->ty == 0.0f);
+
+    /* Closing uses a brief opacity-only fade (no transform) and finishes in ~100 ms. */
+    cui__popup_set(ui, id, false);
+    cui_begin_frame(ui, 1.0f / 60);
+    CHECK(cui__popup_begin(ui, id, 0, CUI_PLACE_BOTTOM_START, 200, 6, 0, true));
+    cui_text(ui, "Ready"); cui__popup_end(ui);
+    cui_end_frame(ui);
+    pn = NULL;
+    for (int i = 0; i < ui->node_count; i++) if (ui->nodes[i].id == id) { pn = &ui->nodes[i]; break; }
+    CHECK(pn && pn->opacity > 0.5f && pn->opacity < 1.0f && pn->scale == 1.0f && pn->ty == 0.0f);
+    bool closed = false;
+    for (int i = 0; i < 8 && !closed; i++) {
         cui_begin_frame(ui, 1.0f / 60);
-        CHECK(cui__popup_begin(ui, id, 0, CUI_PLACE_BOTTOM_START, 200, 6, 0, true));
-        cui_text(ui, "Ready"); cui__popup_end(ui);
+        if (cui__popup_begin(ui, id, 0, CUI_PLACE_BOTTOM_START, 200, 6, 0, true)) {
+            cui_text(ui, "Ready"); cui__popup_end(ui);
+        } else closed = true;
         cui_end_frame(ui);
     }
-    CHECK(cui__popup_get(ui, id, false)->s.x == 1);
+    CHECK(closed && p->s.x == 0.0f);
     cui_destroy(ui);
 }
 
@@ -248,7 +269,7 @@ static void test_keyboard_nav_motion(void) {
         const cui_vertex *v = &dd->vertices[i];
         if (v->mode != CUI_SHADE_RRECT || memcmp(&v->color, &active, sizeof active)) continue;
         float top = v->y - v->ly - v->hh;
-        CHECK(top > 0 && top < cui_get_rect(ui, second).y);
+        CHECK(fabsf(top) < 0.01f);
     }
     cui_destroy(ui);
 }
@@ -734,10 +755,326 @@ static void test_scroll_jump_and_palette(void) {
     cui_destroy(ui);
 }
 
+static cui_node *latency_find_node(cui_ctx *ui, cui_id id) {
+    for (int i = 0; i < ui->node_count; i++) if (ui->nodes[i].id == id) return &ui->nodes[i];
+    return NULL;
+}
+
+static void test_idle_click_hold_dt(void) {
+    cui_ctx *ui = latency_context();
+    cui_id id = cui_make_id(ui, "popover-hold");
+    /* A 75 ms pause between mouse-down and mouse-up must not skip half a 180 ms popover animation. */
+    cui_begin_frame(ui, 0.075f);
+    CHECK(fabsf(cui__animation_dt(ui) - 1.0f / 60.0f) < 0.0001f);
+    cui__popup_set(ui, id, true);
+    CHECK(cui__popup_begin(ui, id, 0, CUI_PLACE_BOTTOM_START, 200, 12, 6, false));
+    cui_text(ui, "Item"); cui__popup_end(ui);
+    cui_popup *p = cui__popup_get(ui, id, false);
+    CHECK(p && p->s.x > 0.0f && p->s.x < 0.6f);
+    cui_end_frame(ui);
+
+    /* An explicit idle_step from cui_app caps a wakeup frame to one display period and clears on end_frame. */
+    ui->idle_step = 1.0f / 120.0f;
+    cui_begin_frame(ui, 0.030f);
+    CHECK(fabsf(cui__animation_dt(ui) - 1.0f / 120.0f) < 0.0001f);
+    cui_end_frame(ui);
+    CHECK(ui->idle_step == 0.0f);
+    cui_begin_frame(ui, 0.030f);
+    CHECK(fabsf(cui__animation_dt(ui) - 0.030f) < 0.0001f);
+    cui_end_frame(ui);
+    cui_destroy(ui);
+}
+
+static void test_popup_origin_flip_and_inert_close(void) {
+    static const char *items[] = { "Alpha", "Beta", "Gamma", "Delta", "Epsilon" };
+    cui_ctx *ui = latency_context();
+    int sel_top = 0, sel_bot = 0;
+    cui_id id_top = 0, id_bot = 0;
+    for (int f = 0; f < 2; f++) {
+        cui_begin_frame(ui, 1.0f / 60);
+        cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 16) {
+            cui_select(ui, "top-sel", items, 5, &sel_top);
+            id_top = cui_last_id(ui);
+            cui_spacer(ui);
+            cui_select(ui, "bot-sel", items, 5, &sel_bot);
+            id_bot = cui_last_id(ui);
+        }
+        cui_end_frame(ui);
+    }
+
+    /* Click the top select: native desktop select opens immediately with crisp 1:1 geometry. */
+    cui_rect tr = cui_get_rect(ui, id_top);
+    cui_input_mouse_move(ui, tr.x + tr.w * 0.5f, tr.y + tr.h * 0.5f);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 16) {
+        cui_select(ui, "top-sel", items, 5, &sel_top);
+        cui_spacer(ui);
+        cui_select(ui, "bot-sel", items, 5, &sel_bot);
+    }
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 16) {
+        cui_select(ui, "top-sel", items, 5, &sel_top);
+        cui_spacer(ui);
+        cui_select(ui, "bot-sel", items, 5, &sel_bot);
+    }
+    cui_end_frame(ui);
+    cui_node *ptop = latency_find_node(ui, id_top ^ 0x5E1Eu);
+    CHECK(ptop && ptop->opacity == 1.0f && ptop->scale == 1.0f && ptop->ty == 0.0f);
+    CHECK((ptop->flags & CUI_NF_HIT_OPAQUE) != 0);
+
+    /* Click outside to dismiss: closing fades opacity without dimming items to disabled or blocking hits. */
+    cui_input_mouse_move(ui, 750, 300);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 16) {
+        cui_select(ui, "top-sel", items, 5, &sel_top);
+        cui_spacer(ui);
+        cui_select(ui, "bot-sel", items, 5, &sel_bot);
+    }
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    ptop = latency_find_node(ui, id_top ^ 0x5E1Eu);
+    CHECK(ptop && ptop->opacity > 0.0f && ptop->opacity < 1.0f && ptop->scale == 1.0f && ptop->ty == 0.0f);
+    CHECK((ptop->flags & CUI_NF_HIT_OPAQUE) == 0);
+    int item_rows = 0;
+    for (int i = 0; i < ui->node_count; i++) {
+        cui_node *n = &ui->nodes[i];
+        if (n->text && strcmp(n->text, "Beta") == 0 && n->parent >= 0) {
+            cui_node *row = &ui->nodes[n->parent];
+            CHECK(row->opacity == 1.0f);
+            CHECK((row->flags & CUI_NF_INTERACTIVE) == 0);
+            item_rows++;
+        }
+    }
+    CHECK(item_rows == 1);
+
+    /* Popovers unfold from their resolved trigger origin, including viewport flips and horizontal placements. */
+    cui_id pop_top = cui_make_id(ui, "pop-top");
+    cui__popup_set(ui, pop_top, true);
+    cui_begin_frame(ui, 1.0f / 60);
+    if (cui__popup_begin(ui, pop_top, id_top, CUI_PLACE_BOTTOM_START, 200, 12, 6, false)) {
+        cui_text(ui, "Top popover");
+        cui__popup_end(ui);
+    }
+    cui_end_frame(ui);
+    cui_node *ntop = latency_find_node(ui, pop_top);
+    CHECK(ntop && ntop->origin_y == 0.0f && ntop->ty < 0.0f && ntop->scale >= CUI__ENTER_SCALE && ntop->scale < 1.0f);
+
+    cui_id pop_bot = cui_make_id(ui, "pop-bot");
+    cui__popup_set(ui, pop_bot, true);
+    cui_begin_frame(ui, 1.0f / 60);
+    if (cui__popup_begin(ui, pop_bot, id_bot, CUI_PLACE_BOTTOM_START, 200, 12, 6, false)) {
+        cui_box(ui, .height = CUI_PX(120)) { cui_text(ui, "Flipped popover"); }
+        cui__popup_end(ui);
+    }
+    cui_end_frame(ui);
+    cui_rect br = cui_get_rect(ui, id_bot);
+    cui_node *nbot = latency_find_node(ui, pop_bot);
+    CHECK(nbot && nbot->rect.y + nbot->rect.h <= br.y + 1.0f);
+    CHECK(nbot->origin_y == 1.0f && nbot->ty > 0.0f);
+
+    cui_id pop_side = cui_make_id(ui, "pop-side");
+    cui__popup_set(ui, pop_side, true);
+    cui_begin_frame(ui, 1.0f / 60);
+    if (cui__popup_begin(ui, pop_side, id_top, CUI_PLACE_RIGHT_START, 180, 12, 6, false)) {
+        cui_text(ui, "Side popover");
+        cui__popup_end(ui);
+    }
+    cui_end_frame(ui);
+    cui_node *nside = latency_find_node(ui, pop_side);
+    CHECK(nside && nside->origin_x == 0.0f && nside->tx < 0.0f && nside->ty == 0.0f);
+    cui_destroy(ui);
+}
+
+static void test_tab_indicator_motion(void) {
+    static const char *labels[] = { "Overview", "Activity", "Metrics", "Settings" };
+    cui_ctx *ui = latency_context();
+    int tab = 0;
+    float box_w = 420;
+    for (int f = 0; f < 3; f++) {
+        cui_begin_frame(ui, 1.0f / 60);
+        cui_column(ui, .width = CUI_PX(box_w)) { cui_segmented(ui, "t", labels, 4, &tab, .full_width = true); }
+        cui_end_frame(ui);
+    }
+    cui_id tid = cui_make_id(ui, "t");
+    int k0 = 0, k2 = 2, k3 = 3;
+    cui_rect r0 = cui_get_rect(ui, cui__hash(&k0, sizeof k0, tid));
+    cui_rect r2 = cui_get_rect(ui, cui__hash(&k2, sizeof k2, tid));
+    cui_rect r3 = cui_get_rect(ui, cui__hash(&k3, sizeof k3, tid));
+    float base_x = cui_get_rect(ui, tid).x;
+
+    /* Segmented mouse switch from 0 -> 2: tight rigid glide (>15% first step) and zero overshoot. */
+    cui_input_mouse_move(ui, r2.x + r2.w * 0.5f, r2.y + r2.h * 0.5f);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(box_w)) { cui_segmented(ui, "t", labels, 4, &tab, .full_width = true); }
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(box_w)) { cui_segmented(ui, "t", labels, 4, &tab, .full_width = true); }
+    cui_end_frame(ui);
+    CHECK(tab == 2);
+    cui_node *row = latency_find_node(ui, tid);
+    CHECK(row && row->abs_first >= 0);
+    float target2 = r2.x - base_x;
+    float x1 = ui->nodes[row->abs_first].rect.x - base_x;
+    CHECK(x1 > target2 * 0.15f && x1 < target2 * 0.55f);
+
+    /* Tight rigid glide keeps width stable (no rubbery stretch) and preserves velocity on interruption. */
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(box_w)) { cui_segmented(ui, "t", labels, 4, &tab, .full_width = true); }
+    cui_end_frame(ui);
+    cui_node *hl_mid = &ui->nodes[latency_find_node(ui, tid)->abs_first];
+    CHECK(fabsf(hl_mid->rect.w - r2.w) < 1.0f);
+    float prev_x = hl_mid->rect.x - base_x;
+    cui_input_mouse_move(ui, r3.x + r3.w * 0.5f, r3.y + r3.h * 0.5f);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(box_w)) { cui_segmented(ui, "t", labels, 4, &tab, .full_width = true); }
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    float before_switch = ui->nodes[latency_find_node(ui, tid)->abs_first].rect.x - base_x;
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(box_w)) { cui_segmented(ui, "t", labels, 4, &tab, .full_width = true); }
+    cui_end_frame(ui);
+    CHECK(tab == 3);
+    float target3 = r3.x - base_x;
+    float after_switch = ui->nodes[latency_find_node(ui, tid)->abs_first].rect.x - base_x;
+    CHECK(after_switch > before_switch + (before_switch - prev_x) * 0.25f);
+    float max_x = after_switch;
+    for (int f = 0; f < 30; f++) {
+        cui_begin_frame(ui, 1.0f / 60);
+        cui_column(ui, .width = CUI_PX(box_w)) { cui_segmented(ui, "t", labels, 4, &tab, .full_width = true); }
+        cui_end_frame(ui);
+        float cur_x = ui->nodes[latency_find_node(ui, tid)->abs_first].rect.x - base_x;
+        if (cur_x > max_x) max_x = cur_x;
+    }
+    CHECK(max_x <= target3 + 0.5f);
+    CHECK(fabsf((ui->nodes[latency_find_node(ui, tid)->abs_first].rect.x - base_x) - target3) < 0.5f);
+
+    /* Resize container while selection is unchanged: indicator locks 1:1 immediately without drifting. */
+    box_w = 560;
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(box_w)) { cui_segmented(ui, "t", labels, 4, &tab, .full_width = true); }
+    cui_end_frame(ui);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(box_w)) { cui_segmented(ui, "t", labels, 4, &tab, .full_width = true); }
+    cui_end_frame(ui);
+    cui_rect r3_new = cui_get_rect(ui, cui__hash(&k3, sizeof k3, tid));
+    cui_node *hl_new = &ui->nodes[latency_find_node(ui, tid)->abs_first];
+    CHECK(fabsf(hl_new->rect.x - r3_new.x) < 0.5f && fabsf(hl_new->rect.w - r3_new.w) < 0.5f);
+
+    /* Keyboard arrow navigation snaps immediately. */
+    ui->focus = cui__hash(&k3, sizeof k3, tid); ui->focus_visible = true;
+    cui_input_key(ui, CUI_KEY_LEFT, true, 0);
+    cui_input_key(ui, CUI_KEY_LEFT, false, 0);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(box_w)) { cui_segmented(ui, "t", labels, 4, &tab, .full_width = true); }
+    cui_end_frame(ui);
+    CHECK(tab == 2);
+    cui_rect r2_new = cui_get_rect(ui, cui__hash(&k2, sizeof k2, tid));
+    hl_new = &ui->nodes[latency_find_node(ui, tid)->abs_first];
+    CHECK(fabsf(hl_new->rect.x - r2_new.x) < 0.5f && fabsf(hl_new->rect.w - r2_new.w) < 0.5f);
+    (void)r0;
+
+    /* Both underline and pill tabs switch immediately like native desktop tabs, and nav rows do not press-scale. */
+    int utab = 0, ptab = 0;
+    for (int f = 0; f < 3; f++) {
+        cui_begin_frame(ui, 1.0f / 60);
+        cui_column(ui, .width = CUI_PX(420)) {
+            cui_tabs(ui, "ut", labels, 4, &utab);
+            cui_tabs(ui, "pt", labels, 4, &ptab, .variant = CUI_TABS_PILL);
+        }
+        cui_end_frame(ui);
+    }
+    cui_id utid = cui_make_id(ui, "ut"), ptid = cui_make_id(ui, "pt");
+    cui_rect u2 = cui_get_rect(ui, cui__hash(&k2, sizeof k2, utid));
+    cui_input_mouse_move(ui, u2.x + u2.w * 0.5f, u2.y + u2.h * 0.5f);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(420)) { cui_tabs(ui, "ut", labels, 4, &utab); cui_tabs(ui, "pt", labels, 4, &ptab, .variant = CUI_TABS_PILL); }
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(420)) { cui_tabs(ui, "ut", labels, 4, &utab); cui_tabs(ui, "pt", labels, 4, &ptab, .variant = CUI_TABS_PILL); }
+    cui_end_frame(ui);
+    CHECK(utab == 2);
+    cui_node *uhl = &ui->nodes[latency_find_node(ui, utid)->abs_first];
+    CHECK(fabsf(uhl->rect.x - (u2.x + 10.0f)) < 0.5f);
+
+    cui_rect p2 = cui_get_rect(ui, cui__hash(&k2, sizeof k2, ptid));
+    cui_input_mouse_move(ui, p2.x + p2.w * 0.5f, p2.y + p2.h * 0.5f);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(420)) { cui_tabs(ui, "ut", labels, 4, &utab); cui_tabs(ui, "pt", labels, 4, &ptab, .variant = CUI_TABS_PILL); }
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(420)) { cui_tabs(ui, "ut", labels, 4, &utab); cui_tabs(ui, "pt", labels, 4, &ptab, .variant = CUI_TABS_PILL); }
+    cui_end_frame(ui);
+    CHECK(ptab == 2);
+    cui_node *prow = latency_find_node(ui, ptid);
+    cui_node *p2n = latency_find_node(ui, cui__hash(&k2, sizeof k2, ptid));
+    CHECK(prow && prow->abs_first < 0 && p2n && p2n->bg.a > 0);
+
+    cui_id nav_id = 0;
+    for (int f = 0; f < 2; f++) {
+        cui_begin_frame(ui, 1.0f / 60);
+        cui_column(ui, .width = CUI_PX(420)) {
+            cui_nav_item(ui, "Activity", .group = "nav-press", .selected = false);
+            nav_id = cui_last_id(ui);
+        }
+        cui_end_frame(ui);
+    }
+    cui_rect nr = cui_get_rect(ui, nav_id);
+    cui_input_mouse_move(ui, nr.x + nr.w * 0.5f, nr.y + nr.h * 0.5f);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .width = CUI_PX(420)) { cui_nav_item(ui, "Activity", .group = "nav-press", .selected = false); }
+    cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_node *nn = latency_find_node(ui, nav_id);
+    CHECK(nn && nn->scale == 1.0f && nn->bg.a > 0);
+
+    /* cui_tab_bar keeps its pill relative to the bar on the same frame when the bar shifts horizontally. */
+    static const cui_tab_bar_item tb_items[] = {
+        { CUI_ICON_HOUSE, "Home", 0 }, { CUI_ICON_SEARCH, "Search", 0 }, { CUI_ICON_USER, "Profile", 0 }
+    };
+    int tb_sel = 1;
+    float pad_left = 10;
+    for (int f = 0; f < 3; f++) {
+        cui_begin_frame(ui, 1.0f / 60);
+        cui_column(ui, .pad_left = pad_left, .width = CUI_FILL) { cui_tab_bar(ui, "tb", tb_items, 3, &tb_sel, .width = CUI_PX(300)); }
+        cui_end_frame(ui);
+    }
+    pad_left = 90;
+    cui_begin_frame(ui, 1.0f / 60);
+    cui_column(ui, .pad_left = pad_left, .width = CUI_FILL) { cui_tab_bar(ui, "tb", tb_items, 3, &tb_sel, .width = CUI_PX(300)); }
+    cui_end_frame(ui);
+    cui_id tbid = cui_make_id(ui, "tb");
+    cui_rect tb_item = cui_get_rect(ui, cui__hash(&tb_sel, sizeof tb_sel, tbid ^ 0x7AB));
+    cui_color pill_c = cui_alpha(CUI_C(ui, FOREGROUND), 0.07f);
+    const cui_draw_data *dd = cui_get_draw_data(ui);
+    bool found_pill = false;
+    for (int i = 0; i < dd->vertex_count; i++) {
+        const cui_vertex *v = &dd->vertices[i];
+        if (v->mode != CUI_SHADE_RRECT || memcmp(&v->color, &pill_c, sizeof pill_c)) continue;
+        float left = v->x - v->lx - v->hw;
+        CHECK(fabsf(left - tb_item.x) < 0.5f);
+        found_pill = true;
+    }
+    CHECK(found_pill);
+    cui_destroy(ui);
+}
+
 int main(void) {
     test_timed_transitions(); test_popup_interruption(); test_mouse_motion_after_keyboard();
     test_key_motion_source(); test_dropdown_duration(); test_keyboard_nav_motion(); test_drag_tracks_pointer();
     test_motion_response(); test_scroll_jump_and_palette();
+    test_idle_click_hold_dt(); test_popup_origin_flip_and_inert_close(); test_tab_indicator_motion();
     test_idle_clock(); test_hold_after_idle(); test_clicks_after_idle(); test_long_marks();
     test_long_line_highlights(); test_parallel_repaint(); test_pending_listing();
 #if !defined(_WIN32) && !defined(__wasm__) && !defined(__EMSCRIPTEN__) && !defined(CUI_NO_FILESYSTEM)

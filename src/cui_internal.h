@@ -155,7 +155,7 @@ float cui__transition(cui_ctx *ui, cui_transition *s, float target, float durati
 #define CUI__T_PANEL     0.28f   /* large panels and gesture settling */
 #define CUI__SPRING_EXPAND CUI__T_EXPAND, 0.0f
 #define CUI__SPRING_ENTER  CUI__T_ENTER, 0.0f
-#define CUI__ENTER_SCALE 0.98f   /* floating layers grow from here */
+#define CUI__ENTER_SCALE 0.98f   /* popovers, dialogs and tooltips grow from here */
 #define CUI__PRESS       0.98f   /* buttons, chips, tiles */
 #define CUI__DISABLED    0.45f   /* opacity of anything disabled */
 /* Radius steps derived from the theme, so a custom scale carries everywhere */
@@ -305,7 +305,8 @@ typedef struct cui_node {
     cui_elevation elevation;
     float elevation_alpha;
     float opacity;
-    float scale;              /* transform around center, 1 = none */
+    float scale;              /* transform around (origin_x, origin_y), 1 = none */
+    float origin_x, origin_y; /* 0..1 inside rect; defaults to 0.5, 0.5 */
     float tx, ty;             /* translation */
 
     /* custom paint */
@@ -456,8 +457,8 @@ typedef struct cui_toast_item {
 } cui_toast_item;
 
 /* Scope stacks used while building one frame (kept per context). */
-typedef struct cui__popup_build { cui_id id; bool disabled_pushed; bool menu; int item_index; } cui__popup_build;
-typedef struct cui__modal_build { cui_id id; bool disabled_pushed, keyboard; bool *open; } cui__modal_build;
+typedef struct cui__popup_build { cui_id id; bool inert_pushed; bool menu; int item_index; } cui__popup_build;
+typedef struct cui__modal_build { cui_id id; bool inert_pushed, keyboard; bool *open; } cui__modal_build;
 typedef struct cui__vlist_build { int count; float row_h; int first; } cui__vlist_build;
 
 #define CUI_MAX_TOASTS 16
@@ -486,6 +487,7 @@ struct cui_ctx {
     bool animating;
     int settle_frames;
     float wakeup;              /* seconds, <0 none */
+    float idle_step;           /* one-frame cap on idle wakeups, 0 when running continuously */
 
     /* frame arena */
     char *arena; size_t arena_used, arena_cap;
@@ -504,6 +506,7 @@ struct cui_ctx {
     cui_id id_stack[CUI_ID_STACK]; int id_depth;
     int auto_counter[CUI_ID_STACK + 1];
     int disabled_depth;
+    int inert_depth;           /* closing overlays: blocks interaction/hits without dimming */
     bool *disabled_stack; int disabled_n, disabled_cap;
 
     /* state store (open addressing over chained entries) */
@@ -714,7 +717,6 @@ void cui__scroll_end_ex(cui_ctx *ui);
 cui_color cui__backdrop(cui_ctx *ui);
 
 void cui__paint_scrollbars(cui_ctx *ui, cui_node *n, cui_rect clip);
-void cui__paint_nav_highlight(cui_ctx *ui, cui_node *n, void *data);
 void cui__paint_focus_ring_node(cui_ctx *ui, cui_node *n, void *data);
 void cui__paint_sheen(cui_ctx *ui, cui_node *n, void *data);   /* data: float strength or NULL */
 

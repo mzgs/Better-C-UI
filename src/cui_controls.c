@@ -526,7 +526,14 @@ bool cui_chip_ex(cui_ctx *ui, const char *label, bool *selected, const cui_chip_
 /* Segmented control and tabs                                               */
 /* ------------------------------------------------------------------------ */
 
-typedef struct { cui_transition x, w; bool init; float hover[32]; float focus; } cui__seg_state;
+typedef struct {
+    cui_spring x, w;
+    float last_tx, last_tw;
+    int last_index;
+    bool init;
+    float hover[32];
+    float focus;
+} cui__seg_state;
 
 typedef struct { cui_color bg, ring; float radius; bool shadow; bool underline; } cui__hl_paint;
 
@@ -555,11 +562,11 @@ static bool cui__segments(cui_ctx *ui, const char *id_str, const char *const *it
     int old = *index;
     cui_id item_ids[32];
     cui_interact ir[32];
-    bool any_focus = false;
+    bool any_focus = false, key_nav = false;
     for (int k = 0; k < count; k++) {
         item_ids[k] = cui__hash(&k, sizeof k, id);
         ir[k] = cui__interact(ui, item_ids[k], CUI_IF_FOCUSABLE);
-        if (ir[k].clicked) *index = k;
+        if (ir[k].clicked) { *index = k; if (ir[k].keyboard_activate) key_nav = true; }
         if (ir[k].focused) any_focus = true;
         if (ir[k].focus_visible) any_focus = true;
     }
@@ -567,24 +574,45 @@ static bool cui__segments(cui_ctx *ui, const char *id_str, const char *const *it
         int focused = -1;
         for (int k = 0; k < count; k++) if (ui->focus == item_ids[k]) focused = k;
         if (focused >= 0 && ui->focus_visible) {
-            if (cui_key_pressed(ui, CUI_KEY_RIGHT) && focused < count - 1) { ui->focus = item_ids[focused + 1]; *index = focused + 1; }
-            if (cui_key_pressed(ui, CUI_KEY_LEFT) && focused > 0) { ui->focus = item_ids[focused - 1]; *index = focused - 1; }
+            if (cui_key_pressed(ui, CUI_KEY_RIGHT) && focused < count - 1) { ui->focus = item_ids[focused + 1]; *index = focused + 1; key_nav = true; }
+            if (cui_key_pressed(ui, CUI_KEY_LEFT) && focused > 0) { ui->focus = item_ids[focused - 1]; *index = focused - 1; key_nav = true; }
         }
     }
     if (*index < 0) *index = 0;
     if (*index >= count) *index = count - 1;
+    bool keyboard = key_nav || cui__key_action(ui);
     cui_rect cr = cui__prev_rect(ui, id);
     cui_rect sr = cui__prev_rect(ui, item_ids[*index]);
     bool have = cui__has_prev_rect(ui, item_ids[*index]) && cui__has_prev_rect(ui, id);
     float tx = sr.x - cr.x, tw = sr.w;
     if (kind == 1) {
         /* underline under the label, not the padding */
-        tx += 10; tw -= 20;
+        float inset = CUI_MIN(10.0f, sr.w * 0.25f);
+        tx += inset; tw -= inset * 2.0f;
     }
     if (have) {
-        if (!st->init) { st->x.x = tx; st->w.x = tw; st->init = true; }
-        cui__transition(ui, &st->x, tx, cui__key_action(ui) ? 0 : CUI__T_TAB, CUI__EASE_STATE);
-        cui__transition(ui, &st->w, tw, cui__key_action(ui) ? 0 : CUI__T_TAB, CUI__EASE_STATE);
+        if (!st->init) {
+            st->x = (cui_spring){ tx, 0 };
+            st->w = (cui_spring){ tw, 0 };
+            st->last_index = *index; st->last_tx = tx; st->last_tw = tw;
+            st->init = true;
+        } else {
+            if (*index == st->last_index) {
+                /* Keep the indicator locked 1:1 to layout changes when selection did not change. */
+                st->x.x += tx - st->last_tx;
+                st->w.x += tw - st->last_tw;
+            }
+            /* All tabs (underline and pill) switch immediately like native desktop tabs;
+             * segmented controls use a tight, rigid critically damped glide (instant on keyboard). */
+            if (kind != 0 || keyboard) {
+                st->x = (cui_spring){ tx, 0 };
+                st->w = (cui_spring){ tw, 0 };
+            } else {
+                cui__spring(ui, &st->x, tx, 0.14f, 0.0f);
+                cui__spring(ui, &st->w, tw, 0.14f, 0.0f);
+            }
+            st->last_index = *index; st->last_tx = tx; st->last_tw = tw;
+        }
     }
     float h = cui__control_height(ui, size);
     /* squeezed (a phone): segments drop to 8px side padding before their labels truncate. The row
@@ -625,8 +653,8 @@ static bool cui__segments(cui_ctx *ui, const char *id_str, const char *const *it
         inner_h = h - 4;
     }
     cui__open(ui, row);
-    if (have && st->init) {
-        int hl = cui__absolute(ui, 0, st->x.x, kind == 0 ? 3 : 0, st->w.x, kind == 1 ? h : inner_h);   /* pill tabs have no inset: the highlight sits on the tab */
+    if (kind != 2 && have && st->init) {
+        int hl = cui__absolute(ui, 0, st->x.x, kind == 0 ? 3 : 0, CUI_MAX(0.0f, st->w.x), kind == 1 ? h : inner_h);
         cui__hl_paint *p = cui__frame_alloc(ui, sizeof *p);
         if (kind == 0) {
             /* the selected segment has to stand off the track in both modes */
@@ -634,12 +662,9 @@ static bool cui__segments(cui_ctx *ui, const char *id_str, const char *const *it
             p->ring = ui->mode == CUI_THEME_DARK ? cui__rgba(255, 255, 255, 22) : cui__rgba(0, 0, 0, 16);
             p->radius = CUI_MIN(ui->theme.radius_control - 3, inner_h * 0.5f);
             p->shadow = true;
-        } else if (kind == 1) {
+        } else {
             p->bg = CUI_C(ui, FOREGROUND);
             p->underline = true;
-        } else {
-            p->bg = CUI_C(ui, ACTIVE);
-            p->radius = CUI_MIN(ui->theme.radius_control, inner_h * 0.5f);
         }
         if (style && cui__color_set(style->bg)) p->bg = cui_color_of(ui, style->bg);
         ui->nodes[hl].paint = cui__paint_highlight;
@@ -648,6 +673,14 @@ static bool cui__segments(cui_ctx *ui, const char *id_str, const char *const *it
     for (int k = 0; k < count; k++) {
         bool sel = k == *index;
         cui__tween(ui, &st->hover[k], ir[k].hovered ? 1.0f : 0.0f, CUI__T_HOVER);
+        /* Illuminate segmented labels in geometric lockstep with the sliding thumb. */
+        float cover = sel ? 1.0f : 0.0f;
+        if (kind == 0 && have && st->init && cui__has_prev_rect(ui, item_ids[k])) {
+            cui_rect kr = cui__prev_rect(ui, item_ids[k]);
+            float kl = kr.x - cr.x, kw = kr.w;
+            float ov = CUI_MIN(st->x.x + st->w.x, kl + kw) - CUI_MAX(st->x.x, kl);
+            cover = kw > 0 ? cui__clampf(ov / kw, 0.0f, 1.0f) : cover;
+        }
         int it = cui__node_new(ui, item_ids[k]);
         cui_node *in = &ui->nodes[it];
         in->dir = CUI_ROW; in->align = CUI_ALIGN_CENTER; in->justify = CUI_JUSTIFY_CENTER; in->gap = 6;
@@ -658,7 +691,10 @@ static bool cui__segments(cui_ctx *ui, const char *id_str, const char *const *it
         if (full_width) in->w = CUI_FILL;
         /* segments nest inside the track (3 in), pill tabs stand alone */
         in->radius = CUI_CORNERS(CUI_MIN(kind == 0 ? ui->theme.radius_control - 3 : ui->theme.radius_control, inner_h * 0.5f));
-        if (kind == 2 && !sel) in->bg = cui_alpha(CUI_C(ui, HOVER), st->hover[k]);
+        if (kind == 2) {
+            if (sel) in->bg = (style && cui__color_set(style->bg)) ? cui_color_of(ui, style->bg) : CUI_C(ui, ACTIVE);
+            else in->bg = cui_alpha(CUI_C(ui, HOVER), st->hover[k]);
+        }
         cui__mark_interactive(ui, it, CUI_IF_FOCUSABLE);
         if (ir[k].hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
         if (ir[k].focus_visible) {
@@ -668,8 +704,10 @@ static bool cui__segments(cui_ctx *ui, const char *id_str, const char *const *it
             in->paint = NULL;
         }
         cui__open(ui, it);
-        cui_color fg = sel ? CUI_C(ui, FOREGROUND) : cui_mix(CUI_C(ui, TEXT_SECONDARY), CUI_C(ui, FOREGROUND), st->hover[k] * 0.7f);
-        if (style) fg = cui__style_text(ui, sel && kind == 2 ? style->bg : CUI_TRANSPARENT, style->color, fg);
+        cui_color idle_base = cui_mix(CUI_C(ui, TEXT_SECONDARY), CUI_C(ui, FOREGROUND), st->hover[k] * 0.7f);
+        cui_color idle_fg = style ? cui__style_text(ui, CUI_TRANSPARENT, style->color, idle_base) : idle_base;
+        cui_color active_fg = style ? cui__style_text(ui, kind == 2 ? style->bg : CUI_TRANSPARENT, style->color, CUI_C(ui, FOREGROUND)) : CUI_C(ui, FOREGROUND);
+        cui_color fg = cui_mix(idle_fg, active_fg, cover);
         if (icons && icons[k]) cui__icon_node(ui, icons[k], 16, fg);
         if (items[k] && cui__display_len(items[k]) > 0) cui__label_text(ui, items[k], CUI_FONT_MEDIUM, lfs, fg);
         cui__close(ui);
@@ -747,54 +785,18 @@ bool cui_tabs_ex(cui_ctx *ui, const char *id, const char *const *items, int coun
 /* Sidebar navigation                                                       */
 /* ------------------------------------------------------------------------ */
 
-typedef struct {
-    uint64_t frame;
-    uint64_t keyboard_frame;
-    cui_id first_id;
-    int first_node;
-    int highlight_node;
-    float target_dy, target_h;
-    bool has_target, init;
-    cui_transition y, h;
-} cui__nav_group;
-
-typedef struct { float hover, focus; cui_transition press; } cui__nav_state;
+typedef struct { float hover, focus; } cui__nav_state;
 
 bool cui_nav_item_ex(cui_ctx *ui, const char *label, const cui_nav_opts *o) {
     cui_nav_opts d;
     memset(&d, 0, sizeof d);
     if (!o) o = &d;
-    cui_id gid = cui_make_id(ui, o->group ? o->group : "#nav");
-    cui__nav_group *g = cui_state(ui, gid, sizeof *g);
     cui_id id = cui_make_id(ui, label) ^ 0x4A570005u;
     cui_interact r = cui__interact(ui, id, CUI_IF_FOCUSABLE);
     cui__nav_state *st = cui_state(ui, id, sizeof *st);
-    if (r.clicked) g->keyboard_frame = r.keyboard_activate ? ui->frame : 0;
     cui__tween(ui, &st->hover, r.hovered ? 1.0f : 0.0f, CUI__T_HOVER);
     cui__tween(ui, &st->focus, r.focus_visible ? 1.0f : 0.0f, CUI__T_FOCUS);
-    if (st->press.x == 0) st->press.x = 1;
-    cui__transition(ui, &st->press, r.pressed ? CUI__PRESS : 1.0f, CUI__T_PRESS, CUI__EASE_FEEDBACK);
-    bool first = g->frame != ui->frame;
-    if (first) {
-        g->frame = ui->frame;
-        g->first_id = id;
-        g->highlight_node = -1;
-    }
-    if (o->selected && cui__has_prev_rect(ui, id) && cui__has_prev_rect(ui, g->first_id)) {
-        cui_rect me = cui__prev_rect(ui, id), f0 = cui__prev_rect(ui, g->first_id);
-        g->target_dy = me.y - f0.y;
-        g->target_h = me.h;
-        g->has_target = true;
-    }
     int i = cui__node_new(ui, id);
-    if (first) g->first_node = i;
-    if (first && g->has_target) {
-        if (!g->init) { g->y.x = g->target_dy; g->h.x = g->target_h; g->init = true; }
-        /* The caller's new selection reaches this highlight up to two frames after activation. */
-        bool keyboard = cui__key_action(ui) || (g->keyboard_frame && ui->frame - g->keyboard_frame <= 2);
-        cui__transition(ui, &g->y, g->target_dy, keyboard ? 0 : CUI__T_TAB, CUI__EASE_STATE);
-        cui__transition(ui, &g->h, g->target_h, keyboard ? 0 : CUI__T_TAB, CUI__EASE_STATE);
-    }
     cui_node *n = &ui->nodes[i];
     n->dir = CUI_ROW; n->align = CUI_ALIGN_CENTER; n->gap = 10;
     n->h = CUI_PX(32);
@@ -804,31 +806,12 @@ bool cui_nav_item_ex(cui_ctx *ui, const char *label, const cui_nav_opts *o) {
     n->w = CUI_FILL;
     n->self_align = CUI_ALIGN_STRETCH;
     n->radius = CUI_CORNERS(CUI__R_ITEM(ui));
-    if (!o->selected) n->bg = cui_alpha(CUI_C(ui, HOVER), st->hover);
-    n->scale = st->press.x;
+    /* Full-width navigation rows answer presses with fill, not scale, so left-aligned labels stay anchored. */
+    if (o->selected) n->bg = cui__color_set(o->bg) ? cui_color_of(ui, o->bg) : CUI_C(ui, ACTIVE);
+    else if (r.pressed) n->bg = cui_mix(CUI_C(ui, HOVER), CUI_C(ui, ACTIVE), 0.5f);
+    else n->bg = cui_alpha(CUI_C(ui, HOVER), st->hover);
     cui__mark_interactive(ui, i, CUI_IF_FOCUSABLE);
     if (r.hovered) cui__set_cursor(ui, CUI_CURSOR_HAND);
-    if (first && g->init) {
-        /* the gliding highlight, positioned relative to the first item */
-        int hl = cui__absolute(ui, 0, 0, g->y.x, 0, g->h.x);
-        g->highlight_node = hl;
-        cui_node *hn = &ui->nodes[hl];
-        hn->abs_anchor = i;
-        hn->w = CUI_PX(0);
-        hn->flags |= CUI_NF_PAINT_AFTER;
-        cui__hl_paint *p = cui__frame_alloc(ui, sizeof *p);
-        p->bg = CUI_C(ui, ACTIVE);
-        p->radius = 10;
-        hn->paint_data = p;
-        extern void cui__paint_nav_highlight(cui_ctx *ui, cui_node *n, void *data);
-        hn->paint = cui__paint_nav_highlight;
-        hn->fx = 0;
-        /* width follows the anchor; resolved in paint */
-    }
-    if (o->selected && g->highlight_node >= 0) {
-        cui__hl_paint *highlight = ui->nodes[g->highlight_node].paint_data;
-        if (cui__color_set(o->bg)) highlight->bg = cui_color_of(ui, o->bg);
-    }
     cui__open(ui, i);
     cui_color fg = o->selected ? CUI_C(ui, FOREGROUND) : cui_mix(CUI_C(ui, TEXT_SECONDARY), CUI_C(ui, FOREGROUND), st->hover * 0.6f);
     fg = cui__style_text(ui, o->selected ? o->bg : CUI_TRANSPARENT, o->color, fg);
@@ -852,15 +835,6 @@ bool cui_nav_item_ex(cui_ctx *ui, const char *label, const cui_nav_opts *o) {
     }
     ui->last_id = id;
     return r.clicked;
-}
-
-void cui__paint_nav_highlight(cui_ctx *ui, cui_node *n, void *data) {
-    cui__hl_paint *p = data;
-    int a = n->abs_anchor;
-    if (a < 0) return;
-    cui_rect r = n->rect;
-    r.w = ui->nodes[a].rect.w;
-    cui_draw_rect(ui, r, CUI_CORNERS(p->radius), p->bg);
 }
 
 void cui_nav_section(cui_ctx *ui, const char *title) {

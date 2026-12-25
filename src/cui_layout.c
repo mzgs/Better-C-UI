@@ -26,6 +26,8 @@ int cui__node_new(cui_ctx *ui, cui_id id) {
     n->abs_anchor = -1;
     n->opacity = 1;
     n->scale = 1;
+    n->origin_x = 0.5f;
+    n->origin_y = 0.5f;
     n->line_height = 1.45f;
     n->max_w = n->max_h = 1e9f;
     if (n->parent >= 0) {
@@ -968,6 +970,29 @@ static void cui__layout_float(cui_ctx *ui, int i) {
     }
     n->rect.x = roundf(x);
     n->rect.y = roundf(y);
+    /* Scale and travel emerge from the resolved anchor/cursor edge, including after viewport flips. */
+    if (n->placement == CUI__PLACE_POINT) {
+        n->origin_x = W > 0 ? cui__clampf((n->fx - n->rect.x) / W, 0.0f, 1.0f) : 0.0f;
+        n->origin_y = H > 0 ? cui__clampf((n->fy - n->rect.y) / H, 0.0f, 1.0f) : 0.0f;
+        if (n->ty != 0) n->ty = fabsf(n->ty) * (n->origin_y > 0.5f ? 1.0f : -1.0f);
+    } else if (n->placement != CUI__PLACE_FULL && n->placement != CUI__PLACE_CENTER && n->anchor) {
+        cui_rect A = cui__anchor_rect(ui, n->anchor);
+        if (A.w > 0 || A.h > 0) {
+            bool horiz = n->placement == CUI_PLACE_LEFT || n->placement == CUI_PLACE_LEFT_START ||
+                         n->placement == CUI_PLACE_RIGHT || n->placement == CUI_PLACE_RIGHT_START;
+            if (horiz) {
+                bool on_left = n->rect.x + W * 0.5f < A.x + A.w * 0.5f;
+                n->origin_x = on_left ? 1.0f : 0.0f;
+                n->origin_y = H > 0 ? cui__clampf((A.y + A.h * 0.5f - n->rect.y) / H, 0.0f, 1.0f) : 0.5f;
+                if (n->tx != 0) n->tx = fabsf(n->tx) * (on_left ? 1.0f : -1.0f);
+            } else {
+                bool above = n->rect.y + H * 0.5f < A.y + A.h * 0.5f;
+                n->origin_y = above ? 1.0f : 0.0f;
+                n->origin_x = W > 0 ? cui__clampf((A.x + A.w * 0.5f - n->rect.x) / W, 0.0f, 1.0f) : 0.5f;
+                if (n->ty != 0) n->ty = fabsf(n->ty) * (above ? 1.0f : -1.0f);
+            }
+        }
+    }
     cui__resolve_h(ui, i);
     cui__place(ui, i);
 }
@@ -1078,7 +1103,7 @@ static void cui__paint_node(cui_ctx *ui, int i, cui_rect clip) {
     cui_node *n = &ui->nodes[i];
     cui_rect r = n->rect;
     bool xf = n->opacity < 0.999f || n->scale != 1.0f || n->tx != 0 || n->ty != 0;
-    if (xf) cui__push_xform(ui, n->scale, r.x + r.w * 0.5f, r.y + r.h * 0.5f, n->opacity, n->tx, n->ty);
+    if (xf) cui__push_xform(ui, n->scale, r.x + r.w * n->origin_x, r.y + r.h * n->origin_y, n->opacity, n->tx, n->ty);
     /* cull nodes outside the clip (and their subtree), after applying the node's own transform */
     if (!(n->flags & CUI_NF_FLOATING)) {
         cui_rect vis = cui__rect_intersect(cui__xform_rect(ui, r), clip);

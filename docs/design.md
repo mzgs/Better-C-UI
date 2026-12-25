@@ -57,10 +57,11 @@ CUI's look is deliberate. These are the rules every component follows, and they 
 | Button press and release | 100 ms |
 | Checkbox, radio, switch and selection fills | 150 ms |
 | Icon changes | 150 ms |
-| Dropdowns, selects and context menus | 150 ms |
-| Popovers and hover cards | 180 ms |
+| Dropdowns, selects and context menus | immediate open; 100 ms opacity-only close (immediate from the keyboard); instant row highlight |
+| Popovers and hover cards | 180 ms open / 120 ms close |
 | Tooltips | 120 ms; warm neighbours appear immediately |
-| Tab and navigation indicators | 150 ms; immediate from the keyboard |
+| Tabs (underline and pill) and sidebar navigation | immediate (rows answer press with fill, not scale) |
+| Segmented controls and tab bar | 140 ms rigid critically damped glide; immediate from the keyboard |
 | Modal opening / closing | 220 / 150 ms |
 | Sidebars and sheets opening | 220 ms |
 | Toast opening / closing | 200 / 120 ms |
@@ -77,11 +78,11 @@ well as the value:
 
 - Animation decisions use current input events, separately from the visible keyboard focus ring. Hover and mouse-triggered panels keep their transitions after keyboard use; keyboard-triggered changes remain immediate.
 - Timed transitions finish at their duration and retarget from the current value without queuing. Springs keep velocity for gestures, reordering and interactive motion. Exponential tweens smooth continuously changing values and color feedback in existing components.
-- Floating layers use opacity and a small transform. Popovers travel 6 pt from 98% scale; dialogs fade from 98% scale without a vertical slide. Sheets slide over content rather than resizing it on every frame.
+- Floating layers use opacity and a small transform. Menus, selects, submenus and context menus open immediately without scaling or sliding and close with a brief opacity-only fade; popovers unfold 4 pt from 98% scale around their resolved anchor edge (including after viewport flips); dialogs fade from 98% scale without a vertical slide; closing overlays stay inert without dimming their contents or blocking clicks behind them. Sheets slide over content rather than resizing it on every frame.
 - Dragged controls, split dividers and scroll positions track input directly. Navigation has no added page animation, so scrolling and component state stay under the application's control.
 - Disabled is one opacity everywhere (45%).
 - Reduced motion snaps transitions to the final state, preserving feedback. `theme.motion` scales durations, including slow motion for inspection.
-- Animation steps resume with one 60 Hz step after a gap longer than 100 ms. Tooltip dwell delays, toast lifetimes and deliberate holds keep the full elapsed time.
+- Animation steps resume with one display frame when waking from idle (or one 60 Hz step after a gap longer than 40 ms). Tooltip dwell delays, toast lifetimes and deliberate holds keep the full elapsed time.
 - Specialty effects such as typewriter text, rolling numbers and gauge needles retain their own timing; the ordinary interaction budgets do not shorten a deliberate hold or a playback clock.
 
 ## Responsive

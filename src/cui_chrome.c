@@ -119,13 +119,23 @@ static void cui__bar_release_keys(cui_ctx *ui, cui__menubar_state *st) {
 }
 
 static void cui__bar_open(cui_ctx *ui, cui__menubar_state *st, int k, bool keys) {
-    if (st->open >= 0 && st->open != k) cui__popup_set(ui, st->pid[st->open], false);
+    bool switching = st->open >= 0 && k >= 0 && st->open != k;
+    if (st->open >= 0 && st->open != k) {
+        cui__popup_set(ui, st->pid[st->open], false);
+        if (switching) {
+            cui_popup *old_p = cui__popup_get(ui, st->pid[st->open], false);
+            if (old_p) old_p->s = (cui_transition){0};
+        }
+    }
     st->open = k;
     if (k < 0) return;
     st->hl = k;
     cui__popup_set(ui, st->pid[k], true);
     cui_popup *p = cui__popup_get(ui, st->pid[k], false);
-    if (p) p->at_mouse = false;
+    if (p) {
+        p->at_mouse = false;
+        if (switching) p->s = (cui_transition){ .x = 1.0f };
+    }
     if (keys) {   /* opened from the keyboard: the first item is ready for Enter */
         cui__menu_nav *nav = cui_state(ui, st->pid[k] ^ 0x4E4156u, sizeof *nav);
         nav->highlight = 0;

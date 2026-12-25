@@ -214,7 +214,7 @@ void cui__app_render(cui_app *app) {
     app->last_present = cui__plat_now();
 }
 
-static void cui__app_begin(cui_app *app) {
+static void cui__app_begin(cui_app *app, bool woke_from_idle) {
     float w, h, s;
     int fw, fh;
     cui__plat_metrics(app, &w, &h, &s, &fw, &fh);
@@ -223,6 +223,15 @@ static void cui__app_begin(cui_app *app) {
     float dt = (float)(now - app->last_time);
     app->last_time = now;
     if (dt <= 0) dt = 1.0f / 120.0f;
+    if (woke_from_idle) {
+        if (app->hz <= 0) {
+            double hz = cui__plat_refresh_hz(app);
+            app->hz = hz >= 24 && hz <= 1000 ? hz : 60;
+            app->hz_checked = now;
+        }
+        /* Event-driven apps sleep until input arrives; cap the wakeup step to one display frame. */
+        app->ui->idle_step = 1.0f / (float)(app->hz >= 24 && app->hz <= 1000 ? app->hz : 60);
+    }
     cui_begin_frame(app->ui, dt);
     app->in_frame = true;
 }
@@ -245,6 +254,7 @@ bool cui_app_frame(cui_app *app) {
     if (!app->running) return false;
     cui_ctx *ui = app->ui;
     double timeout;
+    bool woke_from_idle = false;
     if (app->desc.continuous || cui_needs_redraw(ui) || !app->presented_once) {
         /* Animation frames come at the display's rate. With vsync the swap waits for it; the
          * software renderer, and drivers that ignore the swap interval (software GL, settings
@@ -275,6 +285,7 @@ bool cui_app_frame(cui_app *app) {
                 cui__plat_wait(app, left);
         }
     } else {
+        woke_from_idle = true;
         app->pace_frames = 0;
         app->pace_fast = 0;
         float wake = cui_next_wakeup(ui);
@@ -288,7 +299,7 @@ bool cui_app_frame(cui_app *app) {
     cui__plat_wait(app, timeout);
     if (app->webviews.pump) app->webviews.pump();
     if (!app->running) return false;
-    cui__app_begin(app);
+    cui__app_begin(app, woke_from_idle);
     return true;
 }
 
@@ -306,7 +317,7 @@ void cui__app_live_frame(cui_app *app) {
         cui_end_frame(app->ui); app->in_frame = false;
         if (app->webviews.sync) app->webviews.sync(app);
     }
-    cui__app_begin(app);
+    cui__app_begin(app, false);
     app->frame_cb(app->ui, app->frame_user);
     cui__app_render(app);
     app->in_live_resize = false;
