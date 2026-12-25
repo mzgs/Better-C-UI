@@ -352,6 +352,7 @@ typedef struct cui_scroll_state {
     bool drag_y, drag_x;
     float drag_grab;
     bool hover_bar, rtl;
+    bool snap_y;                /* snap y to ty on the next scroll begin */
     cui_color fade;             /* edge fade color, alpha 0 for none */
 } cui_scroll_state;
 

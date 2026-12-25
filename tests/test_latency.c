@@ -590,10 +590,154 @@ static void test_native_listing(void) {
 }
 #endif
 
+static void test_scroll_jump_and_palette(void) {
+    /* 1. cui_scroll_jump snaps immediately under normal motion and avoids fractional bottom clipping. */
+    const float scales[] = { 1.0f, 2.0f };
+    for (int si = 0; si < 2; si++) {
+        cui_ctx *ui = latency_context();
+        cui_set_viewport(ui, 800, 600, scales[si]);
+        for (int frame = 0; frame < 2; frame++) {
+            cui_begin_frame(ui, 1.0f / 60);
+            cui_scroll(ui, .id = "list", .width = CUI_PX(300), .height = CUI_PX(200), .gap = 1) {
+                for (int i = 0; i < 20; i++) {
+                    cui_push_id_int(ui, i);
+                    cui_box(ui, .id = "row", .width = CUI_FILL, .height = CUI_PX(24.9f)) {}
+                    cui_pop_id(ui);
+                }
+            }
+            cui_end_frame(ui);
+        }
+        /* Immediate jump to middle and to bottom (1e9f) takes effect on Frame 1 with zero clip. */
+        cui_begin_frame(ui, 1.0f / 60);
+        cui_scroll_jump(ui, "list", 150.0f);
+        cui_scroll(ui, .id = "list", .width = CUI_PX(300), .height = CUI_PX(200), .gap = 1) {
+            for (int i = 0; i < 20; i++) {
+                cui_push_id_int(ui, i);
+                cui_box(ui, .id = "row", .width = CUI_FILL, .height = CUI_PX(24.9f)) {}
+                cui_pop_id(ui);
+            }
+        }
+        cui_end_frame(ui);
+        cui_scroll_state *st = cui_state(ui, cui_make_id(ui, "list"), sizeof *st);
+        CHECK(fabsf(st->y - 150.0f) < 0.01f && fabsf(st->ty - 150.0f) < 0.01f);
+
+        cui_begin_frame(ui, 1.0f / 60);
+        cui_scroll_jump(ui, "list", 1e9f);
+        cui_scroll(ui, .id = "list", .width = CUI_PX(300), .height = CUI_PX(200), .gap = 1) {
+            for (int i = 0; i < 20; i++) {
+                cui_push_id_int(ui, i);
+                cui_box(ui, .id = "row", .width = CUI_FILL, .height = CUI_PX(24.9f)) {}
+                cui_pop_id(ui);
+            }
+        }
+        cui_end_frame(ui);
+        cui_rect lr = cui_get_rect(ui, cui_make_id(ui, "list"));
+        cui_push_id_int(ui, 19);
+        cui_rect last = cui_get_rect(ui, cui_make_id(ui, "row"));
+        cui_pop_id(ui);
+        CHECK(last.y >= lr.y && last.y + last.h <= lr.y + lr.h);
+
+        /* Post-scroll cui_scroll_to wakes idle frames when moving, but stays idle when already at bottom. */
+        cui_begin_frame(ui, 1.0f / 60);
+        cui_scroll(ui, .id = "list", .width = CUI_PX(300), .height = CUI_PX(200), .gap = 1) {
+            for (int i = 0; i < 20; i++) {
+                cui_push_id_int(ui, i);
+                cui_box(ui, .id = "row", .width = CUI_FILL, .height = CUI_PX(24.9f)) {}
+                cui_pop_id(ui);
+            }
+        }
+        cui_scroll_to(ui, "list", 1e9f);
+        cui_end_frame(ui);
+        CHECK(!cui_needs_redraw(ui));
+
+        cui_begin_frame(ui, 1.0f / 60);
+        cui_scroll(ui, .id = "list", .width = CUI_PX(300), .height = CUI_PX(200), .gap = 1) {
+            for (int i = 0; i < 20; i++) {
+                cui_push_id_int(ui, i);
+                cui_box(ui, .id = "row", .width = CUI_FILL, .height = CUI_PX(24.9f)) {}
+                cui_pop_id(ui);
+            }
+        }
+        cui_scroll_to(ui, "list", 0.0f);
+        cui_end_frame(ui);
+        CHECK(cui_needs_redraw(ui));
+
+        /* NULL, negative and NaN inputs are safe. */
+        cui_scroll_jump(NULL, "list", 0.0f);
+        cui_scroll_jump(ui, NULL, 0.0f);
+        cui_scroll_jump(ui, "list", -42.0f);
+        CHECK(st->ty == 0.0f);
+        cui_scroll_jump(ui, "list", (float)NAN);
+        CHECK(st->ty == 0.0f);
+        cui_destroy(ui);
+    }
+
+    /* 2. cui_command_palette keeps highlighted row unclipped on every frame of held Up/Down. */
+    cui_ctx *ui = latency_context();
+    cui_command cmds[24];
+    char titles[24][32];
+    for (int i = 0; i < 24; i++) {
+        snprintf(titles[i], sizeof titles[i], "Command %02d", i);
+        cmds[i] = (cui_command){ .title = titles[i], .group = i < 12 ? "First" : "Second" };
+    }
+    bool open = true;
+    for (int f = 0; f < 2; f++) {
+        cui_begin_frame(ui, 1.0f / 60);
+        CHECK(cui_command_palette(ui, &open, cmds, 24) == -1);
+        cui_end_frame(ui);
+    }
+    cui_id pal_id = cui_make_id(ui, "#command-palette");
+    cui_push_id(ui, "#palette");
+    cui_id list_id = cui_make_id(ui, "#list");
+    cui_pop_id(ui);
+
+    for (int k = 1; k < 24; k++) {
+        cui_input_key(ui, CUI_KEY_DOWN, true, 0);
+        cui_begin_frame(ui, 1.0f / 60);
+        CHECK(cui_command_palette(ui, &open, cmds, 24) == -1);
+        cui_end_frame(ui);
+        cui_rect lr = cui_get_rect(ui, list_id);
+        cui_rect rr = cui_get_rect(ui, cui__hash(&k, sizeof k, pal_id));
+        CHECK(lr.h > 100.0f && rr.h > 20.0f);
+        CHECK(rr.y >= lr.y && rr.y + rr.h <= lr.y + lr.h);
+    }
+    /* Wrap from bottom -> 0 snaps back to top (scroll_y == 0). */
+    cui_input_key(ui, CUI_KEY_DOWN, true, 0);
+    cui_begin_frame(ui, 1.0f / 60);
+    CHECK(cui_command_palette(ui, &open, cmds, 24) == -1);
+    cui_end_frame(ui);
+    cui_scroll_state *pss = cui_state(ui, list_id, sizeof *pss);
+    CHECK(pss->y == 0.0f);
+
+    /* Wrap from 0 -> 23 snaps last command cleanly inside view on Frame 1. */
+    cui_input_key(ui, CUI_KEY_UP, true, 0);
+    cui_begin_frame(ui, 1.0f / 60);
+    CHECK(cui_command_palette(ui, &open, cmds, 24) == -1);
+    cui_end_frame(ui);
+    {
+        int last_idx = 23;
+        cui_rect lr = cui_get_rect(ui, list_id);
+        cui_rect rr = cui_get_rect(ui, cui__hash(&last_idx, sizeof last_idx, pal_id));
+        CHECK(pss->y > 200.0f && rr.y >= lr.y && rr.y + rr.h <= lr.y + lr.h);
+    }
+
+    /* Closing and reopening resets scroll back to top. */
+    open = false;
+    cui_begin_frame(ui, 1.0f / 60);
+    CHECK(cui_command_palette(ui, &open, cmds, 24) == -1);
+    cui_end_frame(ui);
+    open = true;
+    cui_begin_frame(ui, 1.0f / 60);
+    CHECK(cui_command_palette(ui, &open, cmds, 24) == -1);
+    cui_end_frame(ui);
+    CHECK(pss->y == 0.0f && pss->ty == 0.0f);
+    cui_destroy(ui);
+}
+
 int main(void) {
     test_timed_transitions(); test_popup_interruption(); test_mouse_motion_after_keyboard();
     test_key_motion_source(); test_dropdown_duration(); test_keyboard_nav_motion(); test_drag_tracks_pointer();
-    test_motion_response();
+    test_motion_response(); test_scroll_jump_and_palette();
     test_idle_clock(); test_hold_after_idle(); test_clicks_after_idle(); test_long_marks();
     test_long_line_highlights(); test_parallel_repaint(); test_pending_listing();
 #if !defined(_WIN32) && !defined(__wasm__) && !defined(__EMSCRIPTEN__) && !defined(CUI_NO_FILESYSTEM)

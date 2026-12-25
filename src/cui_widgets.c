@@ -1100,11 +1100,17 @@ cui_canvas_state cui_canvas_ex(cui_ctx *ui, const char *id_str, cui_size w, cui_
 
 #define CUI__BAR_ZONE 12.0f
 
+static float cui__scroll_max(float content, float view, float scale) {
+    float raw = CUI_MAX(0.0f, content - view);
+    return raw > 0.01f ? ceilf(raw * scale) / scale : 0.0f;
+}
+
 int cui__scroll_begin_ex(cui_ctx *ui, cui_id id, const cui_box *box, bool horizontal) {
     cui_scroll_state *st = cui_state(ui, id, sizeof *st);
     cui_rect pr = cui__prev_rect(ui, id);
-    float max_y = CUI_MAX(0, st->content_h - st->view_h);
-    float max_x = CUI_MAX(0, st->content_w - st->view_w);
+    float s = ui->scale > 0.0f ? ui->scale : 1.0f;
+    float max_y = cui__scroll_max(st->content_h, st->view_h, s);
+    float max_x = cui__scroll_max(st->content_w, st->view_w, s);
     if (ui->scroll_target == id && (ui->scroll_dy != 0 || ui->scroll_dx != 0)) {
         float line = 44;
         float dy = ui->scroll_dy, dx = ui->scroll_dx;
@@ -1155,7 +1161,14 @@ int cui__scroll_begin_ex(cui_ctx *ui, cui_id id, const cui_box *box, bool horizo
     if (!ui->mdown[0]) st->drag_y = st->drag_x = false;
     st->ty = cui__clampf(st->ty, 0, max_y);
     st->tx = cui__clampf(st->tx, 0, max_x);
-    cui__tween(ui, &st->y, st->ty, 0.14f);
+    if (st->snap_y) {
+        st->y = st->ty;
+        st->snap_y = false;
+    } else {
+        st->y = cui__clampf(st->y, 0, max_y);
+        cui__tween(ui, &st->y, st->ty, 0.14f);
+    }
+    st->x = cui__clampf(st->x, 0, max_x);
     cui__tween(ui, &st->x, st->tx, 0.14f);
     if (fabsf(st->y - st->ty) < 0.25f) st->y = st->ty;
     if (fabsf(st->x - st->tx) < 0.25f) st->x = st->tx;
@@ -1168,7 +1181,6 @@ int cui__scroll_begin_ex(cui_ctx *ui, cui_id id, const cui_box *box, bool horizo
     cui_node *n = &ui->nodes[i];
     cui__apply_box(ui, n, box);
     n->flags |= CUI_NF_SCROLL_Y | (horizontal ? CUI_NF_SCROLL_X : 0);
-    float s = ui->scale;
     n->scroll_y = roundf(st->y * s) / s;
     n->scroll_x = roundf(st->x * s) / s;
     cui__open(ui, i);
@@ -1286,9 +1298,25 @@ cui_color cui__backdrop(cui_ctx *ui) {
 
 void cui_scroll_end(cui_ctx *ui) { cui__scroll_end_ex(ui); }
 
-void cui_scroll_to(cui_ctx *ui, const char *scroll_id, float y) {
+static void cui__scroll_set_y(cui_ctx *ui, const char *scroll_id, float y, bool immediate) {
+    if (!ui || !scroll_id) return;
     cui_scroll_state *st = cui_state(ui, cui_make_id(ui, scroll_id), sizeof *st);
-    st->ty = y < 0 ? 0 : y;
+    float ny = (isfinite(y) && y > 0.0f) ? y : 0.0f;
+    float s = ui->scale > 0.0f ? ui->scale : 1.0f;
+    float max_y = cui__scroll_max(st->content_h, st->view_h, s);
+    float clamped = st->view_h > 0.0f ? cui__clampf(ny, 0.0f, max_y) : ny;
+    bool changed = fabsf(st->y - clamped) >= 0.25f || fabsf(st->ty - clamped) >= 0.25f;
+    st->ty = ny;
+    st->snap_y = immediate;
+    if (changed) ui->animating = true;
+}
+
+void cui_scroll_to(cui_ctx *ui, const char *scroll_id, float y) {
+    cui__scroll_set_y(ui, scroll_id, y, false);
+}
+
+void cui_scroll_jump(cui_ctx *ui, const char *scroll_id, float y) {
+    cui__scroll_set_y(ui, scroll_id, y, true);
 }
 
 /* ------------------------------------------------------------------------ */

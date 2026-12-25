@@ -6,6 +6,7 @@ What changed in Better-C-UI, newest first. Component previews and desktop exampl
 
 ### Fixed
 
+- Fixed scroll areas clipping fractional bottom/right edges at max scroll by rounding scroll bounds up to whole device pixels, woke idle frames when `cui_scroll_to` changes the scroll target after `cui_scroll`, and updated `cui_command_palette` keyboard navigation to snap scroll before building the list and reset scroll on reopen or filter changes so held Up/Down keys never lag or clip the highlighted item.
 - Text fields preserve the selection and undo history when no complete UTF-8 character fits and no longer report a change for rejected input.
 - Cut leaves text fields, text areas and the code editor unchanged when the platform has no clipboard setter.
 - Regex searches advance to the next UTF-8 boundary when the starting byte offset falls inside a character.
@@ -43,6 +44,7 @@ What changed in Better-C-UI, newest first. Component previews and desktop exampl
 
 ### Added
 
+- **`cui_scroll_jump(ui, scroll_id, y)`**: immediately snaps a scroll area to vertical offset `y` without smooth-scroll tween lag (clamped to valid bounds), for keyboard list navigation, filter resets and page switches.
 - **Selectable text in `cui_diff_view`**: drag to select text (locked to one side in split mode, skipping fillers and folded rows), double-click words, triple-click lines, Shift+click to extend, edge auto-scroll during drag, Ctrl/Cmd+A select all, Ctrl/Cmd+C copy, and Escape to clear the text selection.
 - **Clickable terminal links**: both `cui::vterm` and core `cui_terminal` now detect plain-text URLs (`https://`, `http://`, `www.`, `mailto:`) across single and soft-wrapped lines (and scrollback in `cui::vterm`, alongside OSC 8 hyperlinks), underline hovered links with a hand cursor, and activate links on plain left-click without requiring Cmd/Ctrl (while preserving drag-to-select across URLs). Window backends also sync live modifier flags on mouse events.
 - **Optional libvterm interactive terminal add-on** (`CUI_VTERM=ON`, `cui::vterm`, `<cui/cui_vterm.h>`): full VT100/xterm-256color/truecolor terminal emulator with POSIX `forkpty` and Windows ConPTY support, event-driven wakeups, headless `no_pty` mode, reflowable scrollback, live search across history, drag/word/line/block selection with custom word delimiters and copy, bracketed paste, mouse/focus reporting, OSC title/bell/visual bell/OSC 52 clipboard/OSC 8 clickable hyperlinks, custom `on_key` intercept hooks, 10 built-in color themes, custom palettes, background image/opacity, custom cell spacing/scrollbar/cursor blink rate, vector box-drawing and block glyphs, and an interactive `terminal` example. Core stays dependency-free.

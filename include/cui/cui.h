@@ -517,7 +517,10 @@ typedef struct cui_scroll_opts {
 } cui_scroll_opts;
 CUI_API void cui_scroll_begin(cui_ctx *ui, const cui_scroll_opts *opts);
 CUI_API void cui_scroll_end(cui_ctx *ui);
+/* Smoothly scrolls to vertical offset `y`; `cui_scroll_jump` snaps immediately
+ * without tween lag (for keyboard navigation, filter resets, or page switches). */
 CUI_API void cui_scroll_to(cui_ctx *ui, const char *scroll_id, float y);
+CUI_API void cui_scroll_jump(cui_ctx *ui, const char *scroll_id, float y);
 
 /* Resizable split view: two panes with a draggable divider. `ratio` is the
  * size of the first pane in 0..1. Call cui_split_next between the panes. */

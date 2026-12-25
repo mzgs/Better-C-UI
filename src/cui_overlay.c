@@ -1525,7 +1525,8 @@ int cui_command_palette(cui_ctx *ui, bool *open, const cui_command *cmds, int co
     cui_id id = cui_make_id(ui, "#command-palette");
     cui__palette_state *st = cui_state(ui, id, sizeof *st);
     bool is_open = open && *open;
-    if (is_open && !st->was_open) { st->query[0] = 0; st->highlight = 0; }
+    bool opened = is_open && !st->was_open;
+    if (opened) { st->query[0] = 0; st->highlight = 0; }
     st->was_open = is_open;
     if (!is_open) return -1;
     int chosen = -1;
@@ -1586,6 +1587,7 @@ int cui_command_palette(cui_ctx *ui, bool *open, const cui_command *cmds, int co
             order[b + 1] = o2; scores[b + 1] = s2;
         }
     }
+    bool nav = n > 0 && (cui_key_pressed(ui, CUI_KEY_DOWN) || cui_key_pressed(ui, CUI_KEY_UP));
     if (n > 0) {
         if (cui_key_pressed(ui, CUI_KEY_DOWN)) st->highlight = (st->highlight + 1) % n;
         if (cui_key_pressed(ui, CUI_KEY_UP)) st->highlight = (st->highlight + n - 1) % n;
@@ -1596,6 +1598,30 @@ int cui_command_palette(cui_ctx *ui, bool *open, const cui_command *cmds, int co
     sb.max_height = 340;
     sb.pad = 6;
     cui_id list_id = cui_make_id(ui, "#list");
+    cui_scroll_state *ss = cui_state(ui, list_id, sizeof *ss);
+    if (opened || (f & CUI_CHANGED)) {
+        ss->y = ss->ty = 0;
+        ss->snap_y = false;
+    } else if (nav) {
+        if (st->highlight == 0) {
+            ss->ty = 0;
+            ss->snap_y = true;
+        } else if (cui__has_prev_rect(ui, list_id)) {
+            cui_id hcid = cui__hash(&order[st->highlight], sizeof(int), id);
+            if (cui__has_prev_rect(ui, hcid)) {
+                cui_rect rr = cui__prev_rect(ui, hcid), lr = cui__prev_rect(ui, list_id);
+                float s = ui->scale > 0.0f ? ui->scale : 1.0f;
+                float base_y = roundf(ss->y * s) / s;
+                if (rr.y + rr.h > lr.y + lr.h - sb.pad) {
+                    ss->ty = CUI_MAX(0.0f, ceilf((base_y + (rr.y + rr.h) - (lr.y + lr.h - sb.pad)) * s) / s);
+                    ss->snap_y = true;
+                } else if (rr.y < lr.y + sb.pad) {
+                    ss->ty = CUI_MAX(0.0f, floorf((base_y - (lr.y + sb.pad - rr.y)) * s) / s);
+                    ss->snap_y = true;
+                }
+            }
+        }
+    }
     cui__scroll_begin_ex(ui, list_id, &sb, false);
     ui->nodes[cui__current(ui)].h = CUI_FIT;
     const char *last_group = NULL;
@@ -1629,15 +1655,6 @@ int cui_command_palette(cui_ctx *ui, bool *open, const cui_command *cmds, int co
         ui->nodes[tt].w = CUI_FILL;
         if (c->shortcut) cui_kbd(ui, c->shortcut);
         cui__close(ui);
-        if (hl && cui__has_prev_rect(ui, cid)) {
-            /* keep the highlighted row visible */
-            cui_scroll_state *ss = cui_state(ui, list_id, sizeof *ss);
-            cui_rect rr = cui__prev_rect(ui, cid), lr = cui__prev_rect(ui, list_id);
-            if (cui_key_pressed(ui, CUI_KEY_DOWN) || cui_key_pressed(ui, CUI_KEY_UP)) {
-                if (rr.y + rr.h > lr.y + lr.h) ss->ty += rr.y + rr.h - (lr.y + lr.h) + 6;
-                if (rr.y < lr.y) ss->ty -= lr.y - rr.y + 6;
-            }
-        }
         if (r.clicked || (hl && cui_key_pressed(ui, CUI_KEY_ENTER))) chosen = order[j];
     }
     if (n == 0) {
