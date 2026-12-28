@@ -158,7 +158,7 @@ struct cui__selection {
     int len, cap, cursor, anchor;
     cui__selection_span *spans;
     int count, span_cap;
-    bool init, dragging, pending_link, disabled;
+    bool init, dragging, dragged, pending_link, disabled;
     float press_x, press_y;
 };
 
@@ -168,9 +168,9 @@ static void cui__selection_free(cui_ctx *ui, void *data) {
     cui__free(ui, s->spans);
 }
 
-static int cui__selection_hit(const cui__selection *s, float x, float y) {
+static int cui__selection_hit_span(const cui__selection *s, float x, float y, int *out_span) {
     float best = 1e30f;
-    int pos = 0;
+    int pos = 0, best_k = -1;
     for (int k = 0; k < s->count; k++) {
         const cui__selection_span *p = &s->spans[k];
         cui_rect r = p->rect;
@@ -179,11 +179,78 @@ static int cui__selection_hit(const cui__selection *s, float x, float y) {
         float d = dy * 100000.0f + dx;
         if (d < best) {
             best = d;
+            best_k = k;
             bool right = x >= r.x + r.w * 0.5f;
             pos = right != p->rtl ? p->end : p->start;
         }
     }
+    if (out_span) *out_span = best_k;
     return pos;
+}
+
+static int cui__selection_hit(const cui__selection *s, float x, float y) {
+    return cui__selection_hit_span(s, x, y, NULL);
+}
+
+/* Dragging a selection past an enclosing scroll area's edge scrolls it into view. */
+static void cui__selection_autoscroll(cui_ctx *ui, const cui__selection *s, const cui__selection_span *span) {
+    if (!span || ui->prev_hit_count <= 0) return;
+    cui_rect probe = { span->rect.x, span->rect.y, CUI_MAX(span->rect.w, 1.0f), CUI_MAX(span->rect.h, 1.0f) };
+    bool has_sr = cui__has_prev_rect(ui, s->id);
+    cui_rect sr = has_sr ? cui__prev_rect(ui, s->id) : (cui_rect){ 0, 0, 0, 0 };
+    float dt = cui__animation_dt(ui);
+    float scale = ui->scale > 0.0f ? ui->scale : 1.0f;
+    bool did_x = false, did_y = false;
+    for (int i = ui->prev_hit_count - 1; i >= 0 && !(did_x && did_y); i--) {
+        const cui_hit *h = &ui->prev_hits[i];
+        if (h->layer != ui->current_layer || !(h->flags & (CUI_NF_SCROLL_X | CUI_NF_SCROLL_Y))) continue;
+        cui_rect ov = cui__rect_intersect(h->rect, probe);
+        if (ov.w <= 0.0f || ov.h <= 0.0f) continue;
+        cui_scroll_state *ss = cui_state(ui, h->id, sizeof *ss);
+        if (!did_x && (h->flags & CUI_NF_SCROLL_X) && ss->content_w > ss->view_w + 0.5f) {
+            float left = h->rect.x, right = h->rect.x + h->rect.w;
+            float dir = 0.0f, dist = 0.0f;
+            if (ui->mx < left) { dir = -1.0f; dist = left - ui->mx; }
+            else if (ui->mx > right) { dir = 1.0f; dist = ui->mx - right; }
+            else if (ui->mx <= left + 4.0f && ui->mx < s->press_x) { dir = -1.0f; }
+            else if (ui->mx >= right - 4.0f && ui->mx > s->press_x) { dir = 1.0f; }
+            if (dir != 0.0f) {
+                float raw_max = CUI_MAX(0.0f, ss->content_w - ss->view_w);
+                float max_x = raw_max > 0.01f ? ceilf(raw_max * scale) / scale : 0.0f;
+                float step = dt * (120.0f + 8.0f * CUI_MIN(dist, 250.0f));
+                float sign = ss->rtl ? -dir : dir;
+                float next_tx = cui__clampf(ss->tx + sign * step, 0.0f, max_x);
+                if (fabsf(next_tx - ss->tx) > 0.01f || fabsf(ss->x - next_tx) > 0.25f) {
+                    ss->tx = next_tx;
+                    ss->last_activity = ui->time;
+                    ui->animating = true;
+                    did_x = true;
+                }
+            }
+        }
+        if (!did_y && (h->flags & CUI_NF_SCROLL_Y) && ss->content_h > ss->view_h + 0.5f) {
+            float top = h->rect.y, bottom = h->rect.y + h->rect.h;
+            float dir = 0.0f, dist = 0.0f;
+            if (ui->my < top) { dir = -1.0f; dist = top - ui->my; }
+            else if (ui->my > bottom) { dir = 1.0f; dist = ui->my - bottom; }
+            else if (ui->my <= top + 4.0f && ui->my < s->press_y) { dir = -1.0f; }
+            else if (ui->my >= bottom - 4.0f && ui->my > s->press_y) { dir = 1.0f; }
+            if (dir < 0.0f && has_sr && sr.y >= top + 0.5f) dir = 0.0f;
+            if (dir > 0.0f && has_sr && sr.y + sr.h <= bottom - 0.5f) dir = 0.0f;
+            if (dir != 0.0f) {
+                float raw_max = CUI_MAX(0.0f, ss->content_h - ss->view_h);
+                float max_y = raw_max > 0.01f ? ceilf(raw_max * scale) / scale : 0.0f;
+                float step = dt * (120.0f + 8.0f * CUI_MIN(dist, 250.0f));
+                float next_ty = cui__clampf(ss->ty + dir * step, 0.0f, max_y);
+                if (fabsf(next_ty - ss->ty) > 0.01f || fabsf(ss->y - next_ty) > 0.25f) {
+                    ss->ty = next_ty;
+                    ss->last_activity = ui->time;
+                    ui->animating = true;
+                    did_y = true;
+                }
+            }
+        }
+    }
 }
 
 static void cui__selection_keys(cui_ctx *ui, cui__selection *s) {
@@ -233,7 +300,7 @@ cui__selection *cui__selection_begin(cui_ctx *ui, cui_id id, const char *source,
     if (!s->init) { s->init = true; cui_state_on_free(ui, sid, cui__selection_free); }
     uint32_t hash = cui__hash(source, (size_t)len, 0);
     if (hash != s->source_hash || len != s->source_len) {
-        s->cursor = s->anchor = 0; s->dragging = s->pending_link = false;
+        s->cursor = s->anchor = 0; s->dragging = s->dragged = s->pending_link = false;
         s->count = s->len = 0; s->source_hash = hash; s->source_len = len;
     }
     s->cursor = CUI_CLAMP(s->cursor, 0, s->len);
@@ -261,15 +328,25 @@ cui__selection *cui__selection_begin(cui_ctx *ui, cui_id id, const char *source,
             if (ui->click_count >= 3) { s->anchor = 0; s->cursor = s->len; }
         }
         s->press_x = ui->mx; s->press_y = ui->my;
-        s->dragging = true; s->pending_link = link_press;
+        s->dragging = true; s->dragged = false; s->pending_link = link_press;
     }
     if (s->pending_link && ui->mdown[0] &&
         (fabsf(ui->mx - s->press_x) > 3 || fabsf(ui->my - s->press_y) > 3)) {
         ui->active = ui->focus = id; ui->focus_visible = false; s->pending_link = false;
+        s->dragged = true;
     }
-    if (s->dragging && !s->pending_link && ui->active == id && ui->mdown[0] && !ui->mpressed[0] && ui->click_count < 2)
-        s->cursor = cui__selection_hit(s, ui->mx, ui->my);
-    if (!ui->mdown[0]) s->dragging = s->pending_link = false;
+    if (s->dragging && !s->pending_link && ui->active == id &&
+        (ui->mdown[0] || ui->mreleased[0]) && !ui->mpressed[0] && ui->click_count < 2) {
+        if (!s->dragged && (fabsf(ui->mx - s->press_x) > 3.0f || fabsf(ui->my - s->press_y) > 3.0f))
+            s->dragged = true;
+        int hit = -1;
+        int pos = cui__selection_hit_span(s, ui->mx, ui->my, &hit);
+        if (hit >= 0) {
+            s->cursor = pos;
+            if (ui->mdown[0] && s->dragged) cui__selection_autoscroll(ui, s, &s->spans[hit]);
+        }
+    }
+    if (!ui->mdown[0]) s->dragging = s->dragged = s->pending_link = false;
     if (r.hovered || (s->dragging && !s->pending_link && ui->active == id)) cui__set_cursor(ui, CUI_CURSOR_TEXT);
     bool covered = false;
     int z = 0;
@@ -295,13 +372,29 @@ int cui__selection_append(cui_ctx *ui, cui__selection *s, const char *text, int 
 void cui__selection_line(cui_ctx *ui, cui__selection *s, int offset, cui_font font, float size,
                          const char *text, int len, cui_rect r, bool tabular, cui_id link) {
     if (!s || s->disabled || len <= 0) return;
-    cui__text_cluster *clusters = cui__frame_alloc(ui, ((size_t)len + 1) * sizeof *clusters);
-    int count = cui__text_clusters(ui, font, size, text, len, tabular, clusters);
-    if (len == 1 && text[0] == '\t') { count = 1; clusters[0] = (cui__text_cluster){ 0, 1, 0, r.w, false }; }
     cui_xform xf = ui->dl.xform_stack[ui->dl.xform_depth - 1];
     cui_rect clip = ui->dl.clip_stack[ui->dl.clip_depth - 1];
     clip.x /= ui->scale; clip.y /= ui->scale; clip.w /= ui->scale; clip.h /= ui->scale;
+    if (clip.w <= 0.0f || clip.h <= 0.0f) return;
     cui_rect world = { r.x * xf.scale + xf.ox / ui->scale, r.y * xf.scale + xf.oy / ui->scale, r.w * xf.scale, r.h * xf.scale };
+    if (world.y + world.h <= clip.y || world.y >= clip.y + clip.h || world.x >= clip.x + clip.w) return;
+    if (world.x + world.w <= clip.x) {
+        /* Keep an end-of-line anchor for short lines scrolled completely past the left clip edge. */
+        if (s->count > 0 && s->spans[s->count - 1].rect.w == 0.0f &&
+            fabsf(s->spans[s->count - 1].rect.y - world.y) < 1.0f) {
+            s->spans[s->count - 1].start = offset + len;
+            s->spans[s->count - 1].end = offset + len;
+        } else if (s->count == 0 || fabsf(s->spans[s->count - 1].rect.y - world.y) >= 1.0f) {
+            CUI__GROW(ui, s->spans, s->count, s->span_cap, 1);
+            s->spans[s->count++] = (cui__selection_span){
+                { clip.x, world.y, 0.0f, world.h }, offset + len, offset + len, false, 0
+            };
+        }
+        return;
+    }
+    cui__text_cluster *clusters = cui__frame_alloc(ui, ((size_t)len + 1) * sizeof *clusters);
+    int count = cui__text_clusters(ui, font, size, text, len, tabular, clusters);
+    if (len == 1 && text[0] == '\t') { count = 1; clusters[0] = (cui__text_cluster){ 0, 1, 0, r.w, false }; }
     cui_rect hit = cui__rect_intersect(world, clip);
     if (hit.w > 0 && hit.h > 0) cui__paint_add_hit(ui, s->id, hit, CUI_NF_INTERACTIVE);
     int a = CUI_MIN(s->cursor, s->anchor), b = CUI_MAX(s->cursor, s->anchor);
@@ -314,6 +407,9 @@ void cui__selection_line(cui_ctx *ui, cui__selection *s, int offset, cui_font fo
         cui_rect wr = { box.x * xf.scale + xf.ox / ui->scale, world.y, box.w * xf.scale, world.h };
         cui_rect visible = cui__rect_intersect(wr, clip);
         if (visible.w <= 0 || visible.h <= 0) continue;
+        if (s->count > 0 && s->spans[s->count - 1].rect.w == 0.0f &&
+            fabsf(s->spans[s->count - 1].rect.y - world.y) < 1.0f)
+            s->count--;
         CUI__GROW(ui, s->spans, s->count, s->span_cap, 1);
         s->spans[s->count++] = (cui__selection_span){ wr, offset + c->start, offset + c->end, c->rtl, link };
         if (ui->focus == s->id && a < offset + c->end && b > offset + c->start) {

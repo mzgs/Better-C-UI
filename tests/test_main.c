@@ -5138,7 +5138,7 @@ typedef struct {
     cui_hex_selection sel;
     cui_hex_result res;
     const cui_hex_range *ranges; int nranges;
-    float width;
+    float width, scroll_h;
     int bpr;
     bool own_sel;      /* pass NULL: the view keeps the selection */
 } hex_ctx;
@@ -5451,7 +5451,7 @@ static void test_hex_view(void) {
 typedef struct {
     const char *text;
     bool markdown, disabled, no_selection, nowrap;
-    float width;
+    float width, scroll_h;
     cui_direction direction;
     cui_id id;
     int links;
@@ -5461,11 +5461,21 @@ static void build_selection(cui_ctx *ui, void *data) {
     selection_test *t = data;
     cui_column(ui, .pad = 20, .width = CUI_PX(t->width > 0 ? t->width + 40 : 340), .direction = t->direction) {
         cui_push_disabled(ui, t->disabled);
-        if (t->markdown) {
-            cui_markdown_result r = cui_markdown(ui, "selection", t->text, .no_selection = t->no_selection);
-            if (r.link) t->links++;
-        } else cui_text(ui, t->text, .selectable = !t->no_selection, .nowrap = t->nowrap);
-        t->id = cui_last_id(ui);
+        if (t->scroll_h > 0) {
+            cui_scroll(ui, .id = "sel-scroll", .width = CUI_FILL, .height = CUI_PX(t->scroll_h)) {
+                if (t->markdown) {
+                    cui_markdown_result r = cui_markdown(ui, "selection", t->text, .no_selection = t->no_selection);
+                    if (r.link) t->links++;
+                } else cui_text(ui, t->text, .selectable = !t->no_selection, .nowrap = t->nowrap);
+                t->id = cui_last_id(ui);
+            }
+        } else {
+            if (t->markdown) {
+                cui_markdown_result r = cui_markdown(ui, "selection", t->text, .no_selection = t->no_selection);
+                if (r.link) t->links++;
+            } else cui_text(ui, t->text, .selectable = !t->no_selection, .nowrap = t->nowrap);
+            t->id = cui_last_id(ui);
+        }
         cui_pop_disabled(ui);
     }
 }
@@ -5622,6 +5632,96 @@ static void test_display_selection(void) {
     selection_copy_all(ui, &t);
     CHECK(strcmp(g_clip, "opted out") == 0);
     cui_destroy(ui);
+
+    /* Dragging past the horizontal edge of a markdown code block scrolls to reveal off-screen text, and back left. */
+    ui = new_ctx();
+    t = (selection_test){
+        .markdown = true,
+        .width = 240,
+        .text = "Prompt:\n\n```text\nSTART ALPHA 0123456789 MIDDLE ABCDEFGHIJKLMN TAIL XYZ 999\nshort\n```"
+    };
+    run(ui, build_selection, &t, 3);
+    cui_push_id(ui, "selection");
+    cui_rect cr = cui_get_rect(ui, cui_make_id(ui, "code0"));
+    cui_pop_id(ui);
+    CHECK(cr.w > 100 && cr.h > 60);
+    float line1_y = cr.y + 40 + 16 + 10;
+    /* Without crossing the right edge, only the visible prefix is selected. */
+    drag2(ui, build_selection, &t, cr.x + 12, line1_y, cr.x + cr.w - 30, line1_y, 4);
+    g_clip[0] = 0;
+    key(ui, build_selection, &t, CUI_KEY_C, CUI_MOD_PRIMARY);
+    CHECK(strstr(g_clip, "START ALPHA") != NULL);
+    CHECK(strstr(g_clip, "TAIL XYZ 999") == NULL);
+    run(ui, build_selection, &t, 30);   /* past the double-click window */
+    /* Holding past the right edge auto-scrolls horizontally until the off-screen tail is selected. */
+    cui_input_mouse_move(ui, cr.x + 12, line1_y);
+    run(ui, build_selection, &t, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_selection, &t, 1);
+    cui_input_mouse_move(ui, cr.x + cr.w + 40, line1_y);
+    run(ui, build_selection, &t, 80);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_selection, &t, 1);
+    g_clip[0] = 0;
+    key(ui, build_selection, &t, CUI_KEY_C, CUI_MOD_PRIMARY);
+    CHECK(strstr(g_clip, "START ALPHA") != NULL);
+    CHECK(strstr(g_clip, "TAIL XYZ 999") != NULL);
+    run(ui, build_selection, &t, 30);
+    /* Dragging back past the left edge from the scrolled end reaches the start of the line again. */
+    cui_input_mouse_move(ui, cr.x + cr.w - 10, line1_y);
+    run(ui, build_selection, &t, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_selection, &t, 1);
+    cui_input_mouse_move(ui, cr.x - 40, line1_y);
+    run(ui, build_selection, &t, 80);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_selection, &t, 1);
+    g_clip[0] = 0;
+    key(ui, build_selection, &t, CUI_KEY_C, CUI_MOD_PRIMARY);
+    CHECK(strstr(g_clip, "START ALPHA") != NULL);
+    CHECK(strstr(g_clip, "TAIL XYZ 999") != NULL);
+    run(ui, build_selection, &t, 30);
+    /* While scrolled past a short line, moving down onto that short line keeps selection on it. */
+    cui_input_mouse_move(ui, cr.x + 12, line1_y);
+    run(ui, build_selection, &t, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_selection, &t, 1);
+    cui_input_mouse_move(ui, cr.x + cr.w + 40, line1_y);
+    run(ui, build_selection, &t, 80);
+    float line2_y = line1_y + 21.0f;
+    cui_input_mouse_move(ui, cr.x + cr.w - 20, line2_y);
+    run(ui, build_selection, &t, 2);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_selection, &t, 1);
+    g_clip[0] = 0;
+    key(ui, build_selection, &t, CUI_KEY_C, CUI_MOD_PRIMARY);
+    CHECK(strstr(g_clip, "TAIL XYZ 999\nshort") != NULL);
+    cui_destroy(ui);
+
+    /* Dragging past the bottom edge of a vertically scrollable container reveals off-screen text. */
+    ui = new_ctx();
+    t = (selection_test){
+        .markdown = true,
+        .width = 240,
+        .scroll_h = 80,
+        .text = "TOP_LINE\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5\n\nLine 6\n\nBOTTOM_LINE"
+    };
+    run(ui, build_selection, &t, 3);
+    cui_rect sr = cui_get_rect(ui, cui_make_id(ui, "sel-scroll"));
+    CHECK(sr.w > 100 && sr.h > 60);
+    cui_input_mouse_move(ui, sr.x + 2, sr.y + 8);
+    run(ui, build_selection, &t, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_selection, &t, 1);
+    cui_input_mouse_move(ui, sr.x + 120, sr.y + sr.h + 40);
+    run(ui, build_selection, &t, 80);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_selection, &t, 1);
+    g_clip[0] = 0;
+    key(ui, build_selection, &t, CUI_KEY_C, CUI_MOD_PRIMARY);
+    CHECK(strstr(g_clip, "TOP_LINE") != NULL);
+    CHECK(strstr(g_clip, "BOTTOM_LINE") != NULL);
+    cui_destroy(ui);
 }
 
 /* markdown view ---------------------------------------------------------- */
@@ -5629,7 +5729,7 @@ static void test_display_selection(void) {
 typedef struct {
     char text[4096];
     int length;             /* 0: strlen */
-    float width;            /* 0: fill a 600 point column */
+    float width, scroll_h;            /* 0: fill a 600 point column */
     bool streaming;
     cui_markdown_result res;
     int links, toggles;
@@ -6075,7 +6175,7 @@ typedef struct {
     char buf[2048];
     char *big; size_t cap;     /* an outside buffer instead of buf, or a smaller capacity for buf */
     const char *lang;
-    float width;
+    float width, scroll_h;
     bool ro;
     char other[32];
     cui_code_editor_result r;
@@ -6577,7 +6677,7 @@ typedef struct {
     cui_diff_mode mode;
     int *current;
     bool no_fold;
-    float width;
+    float width, scroll_h;
     cui_diff_result r;
 } diff_ctx;
 static void build_diff(cui_ctx *ui, void *u) {
