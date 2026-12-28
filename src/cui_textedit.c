@@ -204,7 +204,12 @@ static void cui__selection_autoscroll(cui_ctx *ui, const cui__selection *s, cons
     for (int i = ui->prev_hit_count - 1; i >= 0 && !(did_x && did_y); i--) {
         const cui_hit *h = &ui->prev_hits[i];
         if (h->layer != ui->current_layer || !(h->flags & (CUI_NF_SCROLL_X | CUI_NF_SCROLL_Y))) continue;
-        cui_rect ov = cui__rect_intersect(h->rect, probe);
+        /* Match cui_push_clip's outward pixel snap so glyphs at fractional scroll edges still hit. */
+        float hx0 = floorf(h->rect.x * scale) / scale;
+        float hy0 = floorf(h->rect.y * scale) / scale;
+        float hx1 = ceilf((h->rect.x + h->rect.w) * scale) / scale;
+        float hy1 = ceilf((h->rect.y + h->rect.h) * scale) / scale;
+        cui_rect ov = cui__rect_intersect((cui_rect){ hx0, hy0, hx1 - hx0, hy1 - hy0 }, probe);
         if (ov.w <= 0.0f || ov.h <= 0.0f) continue;
         cui_scroll_state *ss = cui_state(ui, h->id, sizeof *ss);
         if (!did_x && (h->flags & CUI_NF_SCROLL_X) && ss->content_w > ss->view_w + 0.5f) {

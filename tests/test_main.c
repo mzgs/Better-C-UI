@@ -5698,6 +5698,35 @@ static void test_display_selection(void) {
     CHECK(strstr(g_clip, "TAIL XYZ 999\nshort") != NULL);
     cui_destroy(ui);
 
+    /* Fractional horizontal origins (e.g. centered chat column) must not stall auto-scroll at clip edges. */
+    ui = new_ctx();
+    t = (selection_test){
+        .markdown = true,
+        .width = 240.3f,
+        .text = "Wide:\n\n```text\n"
+                "HSCROLL_START 0123456789 alpha beta gamma delta epsilon zeta eta theta iota kappa "
+                "lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega "
+                "HSCROLL_TAIL_END_999\nshort\n```"
+    };
+    run(ui, build_selection, &t, 3);
+    cui_push_id(ui, "selection");
+    cr = cui_get_rect(ui, cui_make_id(ui, "code0"));
+    cui_pop_id(ui);
+    line1_y = cr.y + 40 + 16 + 10;
+    cui_input_mouse_move(ui, cr.x + 12, line1_y);
+    run(ui, build_selection, &t, 1);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    run(ui, build_selection, &t, 1);
+    cui_input_mouse_move(ui, cr.x + cr.w + 48, line1_y);
+    run(ui, build_selection, &t, 160);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    run(ui, build_selection, &t, 1);
+    g_clip[0] = 0;
+    key(ui, build_selection, &t, CUI_KEY_C, CUI_MOD_PRIMARY);
+    CHECK(strstr(g_clip, "HSCROLL_START") != NULL);
+    CHECK(strstr(g_clip, "HSCROLL_TAIL_END_999") != NULL);
+    cui_destroy(ui);
+
     /* Dragging past the bottom edge of a vertically scrollable container reveals off-screen text. */
     ui = new_ctx();
     t = (selection_test){
